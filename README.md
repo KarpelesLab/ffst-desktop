@@ -57,6 +57,14 @@ cargo run --release
 cargo run --release -- https://ff.st/@channel/media   # open on a page of the site
 ```
 
+To package it for Linux (the binary, a `.desktop` file and the icons, under
+`/usr`, and a tarball of them), with Stipple's packaging tool
+(`cargo install stipple`):
+
+```sh
+cargo stipple linux
+```
+
 | | |
 |---|---|
 | Alt+Left | back |

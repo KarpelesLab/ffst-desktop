@@ -14,10 +14,19 @@ use stipple::prelude::*;
 use app::State;
 use images::Images;
 
+/// The window's icon, drawn from the same picture the packages take
+/// theirs from.
+fn icon() -> Pixmap {
+    stipple::render::Svg::parse(include_bytes!("../assets/icon.svg"))
+        .expect("the icon is an SVG")
+        .rasterize(PhysicalSize::new(256, 256), ImageFit::Contain)
+}
+
 /// The app around `state`, not yet running.
 fn build(state: State) -> App<State> {
     App::new(state, view::view)
         .title("FF.ST")
+        .icon(icon())
         // Also what the OS files the kept sign-in under.
         .app_info(
             AppInfo::new("st.ff.desktop")

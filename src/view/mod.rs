@@ -42,9 +42,13 @@ fn top_bar(state: &State, cx: &mut Cx<State>) -> Element {
     } else {
         back.disabled(true).opacity(0.4)
     };
-    let brand = Element::text("FF.ST", theme.typography.title, theme.palette.primary)
-        .bold()
-        .padding(Insets::symmetric(theme.spacing.sm, 0.0));
+    let brand = row(vec![
+        svg(&state.logo).width(33.0).height(24.0),
+        Element::text("FF.ST", theme.typography.title, theme.palette.text).bold(),
+    ])
+    .gap(theme.spacing.sm)
+    .align(Align::Start, Align::Center)
+    .padding(Insets::symmetric(theme.spacing.sm, 0.0));
     let brand = link(brand, "Home").on_tap(cx, State::home);
     let search = text_field(cx, &state.search, |s| &mut s.search)
         .placeholder("Search videos")

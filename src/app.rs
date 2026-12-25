@@ -214,6 +214,8 @@ pub struct State {
     pub pages: Vec<Page>,
     pub search: TextInput,
     pub toasts: Toasts,
+    /// The site's mark, for the bar.
+    pub logo: Arc<Svg>,
     /// What [`State::video_list`] and [`State::comment_draft`] hand out
     /// when the page showing has no list or no comment field.
     spare_list: ListState,
@@ -232,6 +234,9 @@ impl State {
             pages: Vec::new(),
             search: TextInput::new(),
             toasts: Toasts::new(),
+            logo: Arc::new(
+                Svg::parse(include_bytes!("../assets/logo.svg")).expect("the logo is an SVG"),
+            ),
             spare_list: ListState::new(SelectionMode::None),
             spare_input: TextInput::new(),
             next_id: 1,

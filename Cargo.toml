@@ -18,6 +18,18 @@ rsurl = "0.1.23"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+# What `cargo stipple` packages the app as (`cargo stipple linux`: the
+# binary, a .desktop file and the icons, under a prefix).
+[package.metadata.stipple]
+id = "st.ff.desktop"
+name = "FF.ST"
+icon = "assets/icon.svg"
+icon-background = "#6767d6"
+
+[package.metadata.stipple.linux]
+categories = ["AudioVideo", "Video", "Network"]
+comment = "Browse, search and follow FF.ST"
+
 # The software rasterizer and the image decoders are far too slow unoptimized
 # to judge the UI by; the app's own code stays quick to rebuild.
 [profile.dev.package."*"]

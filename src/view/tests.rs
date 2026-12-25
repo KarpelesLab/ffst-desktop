@@ -478,3 +478,19 @@ fn live_the_home_feed_and_a_media_page_load() {
     });
     shot(&mut app, "live-channel");
 }
+
+#[test]
+fn the_icon_draws() {
+    let icon = crate::icon();
+    assert_eq!(icon.size(), PhysicalSize::new(256, 256));
+    // The site's purple in the middle of an edge, a white arrow in the
+    // middle, and nothing in the rounded-off corner.
+    assert_eq!(icon.pixel(128, 6), Some([0x67, 0x67, 0xd6, 0xff]));
+    assert_eq!(icon.pixel(150, 128), Some([0xf9, 0xf9, 0xf9, 0xff]));
+    assert_eq!(icon.pixel(1, 1).map(|p| p[3]), Some(0));
+    if let Some(dir) = std::env::var_os("FFST_SHOTS") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        icon.save_png(dir.join("icon.png")).unwrap();
+    }
+}
