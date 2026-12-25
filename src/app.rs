@@ -1082,6 +1082,12 @@ impl State {
                     Err(e) if e.network => {
                         s.account = Account::SignedIn { user: None, kept };
                     }
+                    // A token just issued that names nobody is still the
+                    // one the user approved: what it can't do will say so.
+                    Ok(None) if !restored => {
+                        s.account = Account::SignedIn { user: None, kept };
+                        s.reload_personal(profile);
+                    }
                     // The token is nobody's (any more).
                     Ok(None) | Err(_) => {
                         s.drop_session();
