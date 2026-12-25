@@ -13,12 +13,20 @@ pub const HOST: &str = "ff.st";
 /// The OAuth2 application the app signs in as.
 pub const CLIENT_ID: &str = "oaap-egwi4i-jowz-bejg-g7dk-252e4jri";
 
-/// A card's picture: 16:9, large enough for a card on a HiDPI screen.
-const THUMBNAIL: &str = "scale_crop=480x270&format=jpeg&quality=85&alias=thumbnail";
-/// The picture a media page shows where its player goes.
-const POSTER: &str = "scale=1280x720&format=jpeg&quality=85&alias=poster";
+// The pictures are asked for in the very variations the website asks for.
+// The platform renders a variation the first time someone wants it, which
+// takes seconds a picture; these are already rendered for whatever was
+// looked at on the site.
+
+/// A card's picture.
+const THUMBNAIL: &str = "scale_crop=358x180&format=png&alias=thumbnail";
+/// What a card's picture is cropped to, height over width.
+pub const THUMBNAIL_ASPECT: f64 = 180.0 / 358.0;
+/// The picture a media page shows where its player goes: the original's
+/// size.
+const POSTER: &str = "strip&format=jpeg&alias=fullsize";
 /// A playlist's cover (they are portrait).
-const COVER: &str = "scale_crop=160x240&format=jpeg&quality=85&alias=thumb";
+const COVER: &str = "scale_crop=160x240&format=webp&quality=80&alias=thumb";
 
 /// How many cards a page of results holds.
 pub const PAGE_SIZE: u32 = 24;
@@ -459,7 +467,7 @@ fn media(v: &Value) -> Media {
         views: count(&v["Views"]),
         published,
         thumbnail: optional(preview, "thumbnail").or_else(|| optional(preview, "Url")),
-        poster: optional(preview, "poster"),
+        poster: optional(preview, "fullsize"),
         likes: count(&v["Likes"]["Like_Count"]),
         liked: flag(&v["Likes"]["Liked"]),
         comments: count(&v["Comments"]["Comment_Count"]),

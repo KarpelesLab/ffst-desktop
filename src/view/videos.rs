@@ -4,8 +4,8 @@
 
 use stipple::prelude::*;
 
-use super::{PAD, caption, centered, failure, loading};
-use crate::api::{Media, Sort};
+use super::{PAD, caption, centered, failure, link, loading};
+use crate::api::{Media, Sort, THUMBNAIL_ASPECT};
 use crate::app::{FeedPage, State, Videos};
 use crate::format;
 
@@ -55,6 +55,8 @@ pub fn sort_tabs(cx: &mut Cx<State>, page_id: u64, sort: Sort) -> Element {
 struct Layout {
     columns: usize,
     card_width: f64,
+    /// A card's picture.
+    picture_height: f64,
     row_height: f64,
 }
 
@@ -63,10 +65,12 @@ impl Layout {
         let room = (window - 2.0 * PAD - GUTTER).max(MIN_CARD);
         let columns = (((room + GAP) / (MIN_CARD + GAP)).floor() as usize).clamp(1, 8);
         let card_width = ((room - GAP * (columns - 1) as f64) / columns as f64).floor();
+        let picture_height = (card_width * THUMBNAIL_ASPECT).round();
         Layout {
             columns,
             card_width,
-            row_height: (card_width * 9.0 / 16.0).round() + TEXT_HEIGHT + GAP,
+            picture_height,
+            row_height: picture_height + TEXT_HEIGHT + GAP,
         }
     }
 }
@@ -79,7 +83,7 @@ pub fn card_center(window: f64, index: usize) -> Point {
     let (column, row) = (index % layout.columns, index / layout.columns);
     Point::new(
         PAD + column as f64 * (layout.card_width + GAP) + layout.card_width / 2.0,
-        row as f64 * layout.row_height + layout.card_width * 9.0 / 32.0,
+        row as f64 * layout.row_height + layout.picture_height / 2.0,
     )
 }
 
@@ -132,7 +136,7 @@ pub fn grid(
         let cards = videos.items[first..]
             .iter()
             .take(layout.columns)
-            .map(|media| card(state, cx, media, layout.card_width, with_channel))
+            .map(|media| card(state, cx, media, &layout, with_channel))
             .collect();
         row(cards)
             .gap(GAP)
@@ -147,12 +151,12 @@ fn card(
     state: &State,
     cx: &mut Cx<State>,
     media: &Media,
-    width: f64,
+    layout: &Layout,
     with_channel: bool,
 ) -> Element {
     let theme = *cx.theme();
     let p = theme.palette;
-    let height = (width * 9.0 / 16.0).round();
+    let (width, height) = (layout.card_width, layout.picture_height);
 
     let picture = match media
         .thumbnail
@@ -198,13 +202,8 @@ fn card(
     let about = caption(cx, about.join(" · ")).ellipsis(Ellipsis::End);
 
     let open = media.clone();
-    column(vec![thumbnail, title, about])
-        .gap(6.0)
-        .width(width)
-        .role(Role::Button)
-        .a11y_label(media.name.clone())
-        .cursor(CursorIcon::Pointer)
-        .on_tap(cx, move |s: &mut State| s.open_media(open.clone()))
+    let card = column(vec![thumbnail, title, about]).gap(6.0).width(width);
+    link(card, media.name.clone()).on_tap(cx, move |s: &mut State| s.open_media(open.clone()))
 }
 
 #[cfg(test)]

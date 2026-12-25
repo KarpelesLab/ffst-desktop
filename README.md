@@ -39,11 +39,14 @@ and AV1 video, AAC audio), and playing them needs these, tracked in
 - [oxideav-mp4#23](https://github.com/OxideAV/oxideav-mp4/issues/23):
   reading movie fragments as they arrive
 
-Two smaller ones show in the window as it is:
+Smaller ones that show in the window as it is:
 [stipple#121](https://github.com/KarpelesLab/stipple/issues/121) (the cards
-of a grid are missing from the accessibility tree) and
+of a grid are missing from the accessibility tree),
 [stipple#122](https://github.com/KarpelesLab/stipple/issues/122) (pictures
-can't have rounded corners).
+can't have rounded corners) and
+[stipple#123](https://github.com/KarpelesLab/stipple/issues/123) (the
+toolkit's own hover highlight strays after a wheel scroll, so cards and
+names dim under the pointer instead).
 
 ## Build and run
 
@@ -51,7 +54,16 @@ Rust 1.95 or later.
 
 ```sh
 cargo run --release
+cargo run --release -- https://ff.st/@channel/media   # open on a page of the site
 ```
+
+| | |
+|---|---|
+| Alt+Left | back |
+| Alt+Home | the home feed |
+| Ctrl+F (⌘F) | search |
+| F5 | reload the page showing |
+| Ctrl+Q (⌘Q) | quit |
 
 ## Tests
 
@@ -71,6 +83,7 @@ render, as PNGs.
 | `src/auth.rs` | signing in, and keeping the token |
 | `src/images.rs` | pictures from the network: fetched and decoded on worker threads, cached |
 | `src/app.rs` | the state: the pages open, what each has loaded, who is signed in |
+| `src/route.rs` | addresses on the site, and the pages they lead to |
 | `src/view/` | the window |
 
 ## License

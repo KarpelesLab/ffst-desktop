@@ -5,6 +5,7 @@ mod app;
 mod auth;
 mod format;
 mod images;
+mod route;
 mod view;
 
 use stipple::platform::AppInfo;
@@ -24,14 +25,51 @@ fn build(state: State) -> App<State> {
                 .version(env!("CARGO_PKG_VERSION")),
         )
         .theme(Theme::dark())
+        .menu(menu)
         .logical_size(Size::new(1280.0, 800.0))
         .min_size(Size::new(640.0, 420.0))
 }
 
+/// The menu bar: where the app's keyboard shortcuts live.
+fn menu(state: &State) -> MenuBar<State> {
+    let go = Menu::new("&Go")
+        .item(
+            MenuItem::new("&Back", State::back)
+                .shortcut(Shortcut::key(KeyCode::ArrowLeft).alt())
+                .enabled(state.can_go_back()),
+        )
+        .item(MenuItem::new("&Home", State::home).shortcut(Shortcut::key(KeyCode::Home).alt()))
+        .item(MenuItem::for_window("&Search", State::focus_search).shortcut(Shortcut::cmd('f')))
+        .item(MenuItem::new("&Reload", State::reload).shortcut(Shortcut::key(KeyCode::F5)))
+        .separator()
+        .item(MenuItem::new("&Quit", State::quit).shortcut(Shortcut::cmd('q')));
+    let account = match state.signed_in() {
+        true => Menu::new("&Account")
+            .item(MenuItem::new("&Following", State::open_following))
+            .separator()
+            .item(MenuItem::new("Sign &out", State::sign_out)),
+        false => Menu::new("&Account").item(MenuItem::new("Sign &in", State::sign_in)),
+    };
+    MenuBar::new().menu(go).menu(account)
+}
+
 fn main() {
-    let app = build(State::new(Images::new(4))).remember_window("main");
+    // An address on the site to open on: `ffst-desktop https://ff.st/@channel/media`.
+    let address = std::env::args().nth(1);
+    if let Some(address) = &address
+        && route::route(address).is_none()
+    {
+        eprintln!("usage: ffst-desktop [https://ff.st/@channel[/media]]");
+        std::process::exit(2);
+    }
+    let app = build(State::new(Images::new(6))).remember_window("main");
     let handle = app.handle();
     let started = handle.clone();
-    handle.update(move |s: &mut State| s.start(started));
+    handle.update(move |s: &mut State| {
+        s.start(started);
+        if let Some(address) = address {
+            s.open_address(&address);
+        }
+    });
     app.run();
 }

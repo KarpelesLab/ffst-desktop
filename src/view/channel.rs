@@ -3,7 +3,7 @@
 
 use stipple::prelude::*;
 
-use super::{PAD, avatar, caption, centered, failure, follow_button, loading, videos};
+use super::{PAD, avatar, caption, centered, failure, follow_button, link, loading, videos};
 use crate::api::{Channel, Playlist};
 use crate::app::{ChannelPage, ChannelTab, FollowingPage, Loadable, PlaylistPage, State};
 use crate::format;
@@ -92,7 +92,7 @@ fn playlists(state: &State, cx: &mut Cx<State>, channel: &Channel, list: &[Playl
                 None => Element::boxed(BoxStyle::filled(theme.palette.surface)),
             };
             let (open, name) = (playlist.clone(), channel.name.clone());
-            row(vec![
+            let item = row(vec![
                 cover.width(48.0).height(72.0).radius(6.0).clip(),
                 column(vec![
                     label(cx, playlist.name.clone()).bold(),
@@ -102,11 +102,8 @@ fn playlists(state: &State, cx: &mut Cx<State>, channel: &Channel, list: &[Playl
             ])
             .gap(theme.spacing.md)
             .align(Align::Start, Align::Center)
-            .padding(Insets::symmetric(0.0, theme.spacing.sm))
-            .role(Role::Button)
-            .a11y_label(playlist.name.clone())
-            .cursor(CursorIcon::Pointer)
-            .on_tap(cx, move |s: &mut State| {
+            .padding(Insets::symmetric(0.0, theme.spacing.sm));
+            link(item, playlist.name.clone()).on_tap(cx, move |s: &mut State| {
                 s.open_playlist(open.clone(), name.clone())
             })
         })
@@ -166,11 +163,9 @@ pub fn following(state: &State, cx: &mut Cx<State>, page_id: u64, page: &Followi
             ])
             .gap(theme.spacing.md)
             .align(Align::Start, Align::Center)
-            .grow(1.0)
-            .role(Role::Button)
-            .a11y_label(format!("Channel {}", channel.name))
-            .cursor(CursorIcon::Pointer)
-            .on_tap(cx, move |s: &mut State| s.open_channel(key.clone()));
+            .grow(1.0);
+            let who = link(who, format!("Channel {}", channel.name))
+                .on_tap(cx, move |s: &mut State| s.open_channel(key.clone()));
             row(vec![who, follow_button(cx, channel)])
                 .gap(theme.spacing.md)
                 .align(Align::Start, Align::Center)

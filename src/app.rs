@@ -15,6 +15,10 @@ use stipple::prelude::*;
 use crate::api::{self, Api, Channel, Comment, Feed, Media, Playlist, Sort, User};
 use crate::auth::{self, Kept, Pending};
 use crate::images::Images;
+use crate::route::{self, Route};
+
+/// The search field's key, to give it the keyboard by.
+pub const SEARCH_FIELD: &str = "search";
 
 /// Something fetched from the platform.
 #[derive(Debug, Clone, PartialEq)]
@@ -386,16 +390,63 @@ impl State {
         self.load_media(id);
     }
 
+    /// Open a media's page knowing only where it is: its channel's key and
+    /// its own.
+    pub fn open_media_at(&mut self, channel: impl Into<String>, key: impl Into<String>) {
+        let id = self.push(PageKind::Media(MediaPage {
+            channel: channel.into(),
+            key: key.into(),
+            media: Loadable::Loading,
+            comments: Loadable::Loading,
+            draft: TextInput::new(),
+            posting: false,
+        }));
+        self.load_media(id);
+    }
+
     pub fn open_channel(&mut self, key: impl Into<String>) {
+        self.open_channel_on(key, ChannelTab::Videos);
+    }
+
+    fn open_channel_on(&mut self, key: impl Into<String>, tab: ChannelTab) {
         let id = self.push(PageKind::Channel(ChannelPage {
             key: key.into(),
             channel: Loadable::Loading,
-            tab: ChannelTab::Videos,
+            tab,
             sort: Sort::Latest,
             videos: Videos::new(),
             playlists: None,
         }));
         self.load_channel(id);
+    }
+
+    /// Open the page an address on the site leads to (see [`route`]);
+    /// `false` when it leads to none.
+    pub fn open_address(&mut self, address: &str) -> bool {
+        match route::route(address) {
+            Some(Route::Home) => self.home(),
+            Some(Route::Channel(channel)) => self.open_channel(channel),
+            Some(Route::Playlists(channel)) => self.open_channel_on(channel, ChannelTab::Playlists),
+            Some(Route::Media(channel, key)) => self.open_media_at(channel, key),
+            None => return false,
+        }
+        true
+    }
+
+    /// What the window is titled: the page showing, then the app.
+    pub fn title(&self) -> String {
+        let page = match &self.top().kind {
+            PageKind::Feed(p) if p.feed.search.is_empty() => None,
+            PageKind::Feed(p) => Some(p.feed.search.as_str()),
+            PageKind::Channel(p) => p.channel.ready().map(|c| c.name.as_str()),
+            PageKind::Media(p) => p.media.ready().map(|m| m.name.as_str()),
+            PageKind::Playlist(p) => Some(p.playlist.name.as_str()),
+            PageKind::Following(_) => Some("Following"),
+        };
+        match page {
+            Some(page) if !page.is_empty() => format!("{page} - FF.ST"),
+            _ => "FF.ST".into(),
+        }
     }
 
     pub fn open_playlist(&mut self, playlist: Playlist, channel_name: String) {
@@ -557,12 +608,59 @@ impl State {
         self.run(
             move |api| api.channel(&key),
             move |s, result| {
-                if let Some(PageKind::Channel(p)) = s.page_mut(page_id).map(|p| &mut p.kind) {
-                    p.channel = result.into();
-                }
+                let Some(PageKind::Channel(p)) = s.page_mut(page_id).map(|p| &mut p.kind) else {
+                    return;
+                };
+                p.channel = result.into();
+                let tab = p.tab;
                 s.load_videos(page_id);
+                // The tab it shows may be waiting for the channel too.
+                s.set_channel_tab(page_id, tab);
             },
         );
+    }
+
+    /// Fetch again what the page showing shows.
+    pub fn reload(&mut self) {
+        let id = self.top().id;
+        let Some(page) = self.page_mut(id) else {
+            return;
+        };
+        match &mut page.kind {
+            PageKind::Feed(FeedPage { videos, .. })
+            | PageKind::Playlist(PlaylistPage { videos, .. }) => {
+                videos.start_over();
+                self.load_videos(id);
+            }
+            PageKind::Channel(p) => {
+                p.videos.start_over();
+                p.playlists = None;
+                if p.channel.ready().is_none() {
+                    p.channel = Loadable::Loading;
+                }
+                self.load_channel(id);
+            }
+            PageKind::Media(p) => {
+                if p.media.ready().is_none() {
+                    p.media = Loadable::Loading;
+                }
+                self.load_media(id);
+            }
+            PageKind::Following(_) => self.load_following(id),
+        }
+    }
+
+    /// Put the keyboard in the search field of `window`.
+    pub fn focus_search(&mut self, window: WindowId) {
+        if let Some(handle) = &self.handle {
+            handle.focus(window, SEARCH_FIELD);
+        }
+    }
+
+    pub fn quit(&mut self) {
+        if let Some(handle) = &self.handle {
+            handle.exit();
+        }
     }
 
     pub fn set_channel_tab(&mut self, page_id: u64, tab: ChannelTab) {

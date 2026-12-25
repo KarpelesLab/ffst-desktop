@@ -3,7 +3,7 @@
 
 use stipple::prelude::*;
 
-use super::{PAD, avatar, caption, failure, follow_button, loading};
+use super::{PAD, avatar, caption, failure, follow_button, link, loading};
 use crate::api::{Comment, Media};
 use crate::app::{Loadable, MediaPage, State};
 use crate::format;
@@ -109,11 +109,9 @@ fn people(state: &State, cx: &mut Cx<State>, page_id: u64, media: &Media) -> Ele
             .gap(2.0),
         ])
         .gap(theme.spacing.sm)
-        .align(Align::Start, Align::Center)
-        .role(Role::Button)
-        .a11y_label(format!("Channel {}", channel.name))
-        .cursor(CursorIcon::Pointer)
-        .on_tap(cx, move |s: &mut State| s.open_channel(key.clone()));
+        .align(Align::Start, Align::Center);
+        let who = link(who, format!("Channel {}", channel.name))
+            .on_tap(cx, move |s: &mut State| s.open_channel(key.clone()));
         items.push(who);
         items.push(follow_button(cx, channel));
     }

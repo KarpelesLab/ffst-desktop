@@ -10,7 +10,7 @@ mod videos;
 use stipple::prelude::*;
 
 use crate::api::Channel;
-use crate::app::{Account, PageKind, SignIn, State};
+use crate::app::{Account, PageKind, SEARCH_FIELD, SignIn, State};
 use crate::auth::Kept;
 
 /// The margin around a page's content.
@@ -18,6 +18,7 @@ const PAD: f64 = 20.0;
 
 pub fn view(state: &State, cx: &mut Cx<State>) -> Element {
     state.images.begin_build();
+    cx.set_window_title(state.title());
     let page = state.top();
     let body = match &page.kind {
         PageKind::Feed(p) => videos::feed(state, cx, page.id, p),
@@ -43,14 +44,12 @@ fn top_bar(state: &State, cx: &mut Cx<State>) -> Element {
     };
     let brand = Element::text("FF.ST", theme.typography.title, theme.palette.primary)
         .bold()
-        .padding(Insets::symmetric(theme.spacing.sm, 0.0))
-        .role(Role::Button)
-        .a11y_label("Home")
-        .cursor(CursorIcon::Pointer)
-        .on_tap(cx, State::home);
+        .padding(Insets::symmetric(theme.spacing.sm, 0.0));
+    let brand = link(brand, "Home").on_tap(cx, State::home);
     let search = text_field(cx, &state.search, |s| &mut s.search)
         .placeholder("Search videos")
         .on_submit(cx, State::submit_search)
+        .key(SEARCH_FIELD)
         .width(380.0)
         .shrink(1.0);
 
@@ -159,6 +158,16 @@ fn failure(cx: &mut Cx<State>, message: &str, page_id: u64) -> Element {
         .align(Align::Start, Align::Center)
         .max_width(480.0),
     )
+}
+
+/// Make `el` something to click that isn't a button: a card, a channel's
+/// name. It names itself to assistive technologies and dims a little under
+/// the pointer.
+fn link(el: Element, name: impl Into<String>) -> Element {
+    el.role(Role::Button)
+        .a11y_label(name)
+        .cursor(CursorIcon::Pointer)
+        .hovered(|el| el.opacity(0.82))
 }
 
 /// A line of small, quiet text.

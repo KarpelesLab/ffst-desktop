@@ -89,7 +89,7 @@ fn app() -> App<State> {
     stipple::anim::set_reduced_motion(Some(true));
     let images = Images::new(0);
     for n in 0..40 {
-        images.insert(&format!("https://sample/thumb/{n}"), picture(480, 270, n));
+        images.insert(&format!("https://sample/thumb/{n}"), picture(358, 180, n));
     }
     images.insert("https://sample/icon", picture(96, 96, 7));
     let mut state = State::new(images);
@@ -359,6 +359,56 @@ fn a_narrow_window_takes_fewer_columns() {
         panic!("the card didn't open: {:?}", top(&app));
     };
     assert_eq!(page.key, "key3");
+}
+
+#[test]
+fn addresses_on_the_site_open_their_pages() {
+    let mut app = app();
+    assert!(app.state_mut().open_address("https://ff.st/@sample/key7"));
+    let PageKind::Media(page) = top(&app) else {
+        panic!("not the media: {:?}", top(&app));
+    };
+    assert_eq!(
+        (page.channel.as_str(), page.key.as_str()),
+        ("sample", "key7")
+    );
+    // Nothing is known of it yet.
+    shot(&mut app, "media-loading");
+    assert_eq!(app.state().title(), "FF.ST");
+    if let Some(PageKind::Media(page)) = app.state_mut().pages.last_mut().map(|p| &mut p.kind) {
+        page.media = Loadable::Ready(media(7));
+    }
+    assert_eq!(app.state().title(), format!("{} - FF.ST", media(7).name));
+
+    assert!(app.state_mut().open_address("ff.st/@sample/~pl/2"));
+    let PageKind::Channel(page) = top(&app) else {
+        panic!("not the channel: {:?}", top(&app));
+    };
+    assert_eq!(page.tab, ChannelTab::Playlists);
+    assert!(!app.state_mut().open_address("https://example.com/@sample"));
+    assert_eq!(app.state().pages.len(), 3);
+}
+
+#[test]
+fn the_menu_bar_carries_the_shortcuts() {
+    let mut app = app();
+    app.state_mut().open_media(media(1));
+    shot(&mut app, "menu-bar");
+    assert!(app.find_text("Go").is_some() || app.find(Role::Button, "Go").is_some());
+    // Alt+Left goes back.
+    assert!(app.press_key_code(KeyCode::ArrowLeft, Modifiers::ALT));
+    assert!(matches!(top(&app), PageKind::Feed(_)));
+    // And does nothing with nowhere to go back to.
+    app.render_once();
+    app.press_key_code(KeyCode::ArrowLeft, Modifiers::ALT);
+    assert_eq!(app.state().pages.len(), 1);
+
+    // F5 starts the page showing over.
+    assert!(app.press_key_code(KeyCode::F5, Modifiers::default()));
+    let PageKind::Feed(page) = top(&app) else {
+        unreachable!()
+    };
+    assert!(page.videos.items.is_empty() && page.videos.loading);
 }
 
 /// The app against the real platform, off-screen: the home feed and its
