@@ -1,0 +1,430 @@
+//! The window, driven off-screen as a user would: built around sample data
+//! (nothing is fetched: the app has no handle to run requests with, and the
+//! picture cache no workers), clicked and typed into, and checked through
+//! its accessibility tree and the state.
+//!
+//! With `FFST_SHOTS=dir` each step's frame is saved there as a PNG.
+//!
+//! The cards are clicked where they are laid out, not found by name: the
+//! rows of the list they are in hide what they hold from the accessibility
+//! tree (KarpelesLab/stipple#121).
+
+use stipple::prelude::*;
+
+use crate::api::{Channel, Comment, Media, Page as ApiPage, Playlist, User};
+use crate::app::{Account, ChannelTab, Loadable, PageKind, State};
+use crate::auth::Kept;
+use crate::images::Images;
+
+use super::videos::card_center;
+
+/// A picture: a diagonal blend between two colors.
+fn picture(width: u32, height: u32, seed: u32) -> Pixmap {
+    let a = [
+        40 + seed * 53 % 180,
+        60 + seed * 97 % 150,
+        90 + seed * 31 % 140,
+    ];
+    let mut data = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let t = (x + y) * 255 / (width + height);
+            for c in a {
+                data.push(((c * (255 - t) + (255 - c) * t / 3) / 255) as u8);
+            }
+            data.push(255);
+        }
+    }
+    Pixmap::from_rgba8(PhysicalSize::new(width, height), data)
+}
+
+fn channel() -> Channel {
+    Channel {
+        id: "chan-1".into(),
+        key: "sample".into(),
+        name: "Sample Channel".into(),
+        description: "Short films, long takes, and the occasional test pattern.".into(),
+        icon: Some("https://sample/icon".into()),
+        followers: 1_250,
+        ..Channel::default()
+    }
+}
+
+fn media(n: u32) -> Media {
+    let titles = [
+        "A walk through the old harbour before sunrise",
+        "Why bridges sing in the wind",
+        "Tuning a piano by ear",
+        "The quiet season",
+        "Ten minutes of rain on a tin roof, uninterrupted, for sleeping",
+    ];
+    Media {
+        id: format!("chmed-{n}"),
+        channel_id: "chan-1".into(),
+        key: format!("key{n}"),
+        name: format!("{} #{n}", titles[n as usize % titles.len()]),
+        description: "Filmed over three mornings in early spring.\nNo narration.".into(),
+        duration: 47.0 + f64::from(n) * 211.0,
+        views: u64::from(n) * 1_337,
+        published: crate::format::now() - i64::from(n) * 190_000 - 600,
+        thumbnail: Some(format!("https://sample/thumb/{n}")),
+        likes: u64::from(n) * 3,
+        comments: 2,
+        comments_key: format!("chmed-{n}.key"),
+        channel: Some(channel()),
+        ..Media::default()
+    }
+}
+
+fn videos(range: std::ops::Range<u32>, pages: u32) -> crate::api::Result<ApiPage<Media>> {
+    Ok(ApiPage {
+        items: range.map(media).collect(),
+        pages,
+        total: 61,
+    })
+}
+
+/// The app on its home feed, the first page of it loaded.
+fn app() -> App<State> {
+    stipple::anim::set_reduced_motion(Some(true));
+    let images = Images::new(0);
+    for n in 0..40 {
+        images.insert(&format!("https://sample/thumb/{n}"), picture(480, 270, n));
+    }
+    images.insert("https://sample/icon", picture(96, 96, 7));
+    let mut state = State::new(images);
+    let home = state.pages[0].id;
+    state.videos_loaded(home, 0, videos(1..25, 3));
+    let mut app = crate::build(state);
+    // A list is built for the height the frame before gave it.
+    app.render_once();
+    app
+}
+
+/// Click the `index`th card of the grid showing.
+fn click_card(app: &mut App<State>, index: usize) -> bool {
+    app.render_once();
+    let tree = app.accessibility_tree().expect("a tree");
+    let nodes = tree.descendants();
+    let list = nodes
+        .iter()
+        .find(|n| n.role == Role::List)
+        .expect("a grid of videos");
+    let at = card_center(tree.bounds.size.width, index);
+    let origin = list.bounds.origin;
+    app.click_at(Point::new(origin.x + at.x, origin.y + at.y))
+}
+
+/// Click the `nth` text field of the window (they are named by what they
+/// hold, which is nothing).
+fn click_field(app: &mut App<State>, nth: usize) -> bool {
+    app.render_once();
+    let tree = app.accessibility_tree().expect("a tree");
+    let fields: Vec<_> = tree
+        .descendants()
+        .into_iter()
+        .filter(|n| n.role == Role::TextField)
+        .map(|n| n.bounds.center())
+        .collect();
+    app.click_at(fields[nth])
+}
+
+fn shot(app: &mut App<State>, name: &str) {
+    let frame = app.render_once();
+    if let Some(dir) = std::env::var_os("FFST_SHOTS") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        frame.save_png(dir.join(format!("{name}.png"))).unwrap();
+    }
+}
+
+fn top(app: &App<State>) -> &PageKind {
+    &app.state().top().kind
+}
+
+#[test]
+fn the_home_feed_lists_videos_and_a_card_opens_its_page() {
+    let mut app = app();
+    shot(&mut app, "home");
+    let name = media(2).name;
+    assert!(app.find_text("Videos").is_some());
+    assert!(app.find_text("61 videos").is_some());
+    assert!(app.find(Role::Button, "Sign in").is_some());
+    // Nowhere to go back to from home.
+    assert!(!app.state().can_go_back());
+
+    // The second card is the second video.
+    assert!(click_card(&mut app, 1));
+    let PageKind::Media(page) = top(&app) else {
+        panic!("the card didn't open its page: {:?}", top(&app));
+    };
+    assert_eq!(page.key, "key2");
+    shot(&mut app, "media");
+    assert!(app.find_text(&name).is_some());
+    assert!(app.find(Role::Button, "Watch on ff.st").is_some());
+    assert!(app.find(Role::Button, "Follow").is_some());
+
+    assert!(app.click(Role::Button, "Back"));
+    assert!(matches!(top(&app), PageKind::Feed(_)));
+}
+
+#[test]
+fn liking_signed_out_offers_to_sign_in() {
+    let mut app = app();
+    app.state_mut().open_media(media(1));
+    shot(&mut app, "media-signed-out");
+    assert!(app.click(Role::Button, "Like"));
+    shot(&mut app, "media-like-toast");
+    assert!(app.find(Role::Button, "Sign in").is_some());
+    let PageKind::Media(page) = top(&app) else {
+        unreachable!()
+    };
+    assert!(!page.media.ready().unwrap().liked);
+}
+
+#[test]
+fn a_media_page_shows_comments_and_what_the_user_did() {
+    let mut app = app();
+    app.state_mut().account = Account::SignedIn {
+        user: Some(User { name: "Ada".into() }),
+        kept: Kept::Stored,
+    };
+    app.state_mut().open_media(media(3));
+    let id = app.state().top().id;
+    if let Some(PageKind::Media(page)) = app.state_mut().pages.last_mut().map(|p| &mut p.kind) {
+        page.comments = Loadable::Ready(vec![
+            Comment {
+                author: "Grace".into(),
+                message: "The light at 2:10 is something else.".into(),
+                date: crate::format::now() - 7_200,
+                likes: 4,
+            },
+            Comment {
+                author: String::new(),
+                message: "More of these, please.".into(),
+                date: 0,
+                likes: 0,
+            },
+        ]);
+    }
+    shot(&mut app, "media-signed-in");
+    assert!(
+        app.find_text("The light at 2:10 is something else.")
+            .is_some()
+    );
+    assert!(app.find_text("Someone").is_some());
+    assert!(app.find_text("Ada").is_some());
+    assert!(app.find(Role::Button, "Sign out").is_some());
+
+    // Signed in, a like shows at once (the platform is told off-screen).
+    assert!(app.click(Role::Button, "Like"));
+    let PageKind::Media(page) = top(&app) else {
+        unreachable!()
+    };
+    let liked = page.media.ready().unwrap();
+    assert!(liked.liked);
+    assert_eq!(liked.likes, 10);
+    assert!(app.find(Role::Button, "Liked").is_some());
+
+    assert!(app.click(Role::Button, "Follow"));
+    assert!(app.find(Role::Button, "Following").is_some());
+    shot(&mut app, "media-liked-followed");
+
+    // The channel's name opens the channel.
+    assert!(app.click(Role::Button, "Channel Sample Channel"));
+    assert!(matches!(top(&app), PageKind::Channel(_)));
+    let _ = id;
+}
+
+#[test]
+fn searching_from_the_bar_opens_the_results() {
+    let mut app = app();
+    assert!(click_field(&mut app, 0));
+    assert!(app.type_text("harbour"));
+    assert!(app.press_key(KeyInput::Enter));
+    let PageKind::Feed(page) = top(&app) else {
+        panic!("not the results: {:?}", top(&app));
+    };
+    assert_eq!(page.feed.search, "harbour");
+    assert_eq!(app.state().pages.len(), 2);
+    let id = app.state().top().id;
+    app.state_mut().videos_loaded(id, 0, videos(4..7, 1));
+    shot(&mut app, "search");
+    assert!(app.find_text("Results for “harbour”").is_some());
+    // The results' second card is the second of them.
+    assert!(click_card(&mut app, 1));
+    let PageKind::Media(page) = top(&app) else {
+        panic!("the result didn't open: {:?}", top(&app));
+    };
+    assert_eq!(page.key, "key5");
+
+    // The brand goes home, from however deep, and empties the field.
+    assert_eq!(app.state().pages.len(), 3);
+    assert!(app.click(Role::Button, "Home"));
+    assert_eq!(app.state().pages.len(), 1);
+    assert!(app.state().search.is_empty());
+}
+
+#[test]
+fn a_channel_page_has_its_videos_and_its_playlists() {
+    let mut app = app();
+    app.state_mut().open_channel("sample");
+    shot(&mut app, "channel-loading");
+    let id = app.state().top().id;
+    if let Some(PageKind::Channel(page)) = app.state_mut().pages.last_mut().map(|p| &mut p.kind) {
+        page.channel = Loadable::Ready(channel());
+    }
+    app.state_mut().videos_loaded(id, 0, videos(1..9, 1));
+    shot(&mut app, "channel");
+    assert!(app.find_text("Sample Channel").is_some());
+    assert!(app.find_text("@sample · 1.2K followers").is_some());
+    assert!(click_card(&mut app, 3));
+    let PageKind::Media(page) = top(&app) else {
+        panic!("the channel's video didn't open: {:?}", top(&app));
+    };
+    assert_eq!(page.key, "key4");
+    app.state_mut().back();
+
+    app.state_mut().set_channel_tab(id, ChannelTab::Playlists);
+    if let Some(PageKind::Channel(page)) = app.state_mut().pages.last_mut().map(|p| &mut p.kind) {
+        page.playlists = Some(Loadable::Ready(vec![Playlist {
+            id: "chpls-1".into(),
+            channel_id: "chan-1".into(),
+            key: "pl".into(),
+            name: "Mornings".into(),
+            items: 5,
+            cover: None,
+        }]));
+    }
+    shot(&mut app, "channel-playlists");
+    assert!(app.click(Role::Button, "Mornings"));
+    let PageKind::Playlist(page) = top(&app) else {
+        panic!("the playlist didn't open: {:?}", top(&app));
+    };
+    assert_eq!(page.channel_name, "Sample Channel");
+    let id = app.state().top().id;
+    app.state_mut().videos_loaded(id, 0, videos(1..6, 1));
+    shot(&mut app, "playlist");
+    assert!(
+        app.find_text("Playlist · Sample Channel · 5 videos")
+            .is_some()
+    );
+}
+
+#[test]
+fn a_failed_page_offers_to_try_again() {
+    let mut app = app();
+    app.state_mut().search.set_text("anything");
+    app.state_mut().submit_search();
+    let id = app.state().top().id;
+    app.state_mut()
+        .videos_loaded(id, 0, Err(crate::api::Error::new("Couldn't reach ff.st.")));
+    shot(&mut app, "failure");
+    assert!(app.find_text("Couldn't reach ff.st.").is_some());
+    assert!(app.click(Role::Button, "Try again"));
+    let PageKind::Feed(page) = top(&app) else {
+        unreachable!()
+    };
+    assert!(page.videos.loading && page.videos.error.is_none());
+}
+
+#[test]
+fn signing_in_shows_what_to_do_and_can_be_cancelled() {
+    let mut app = app();
+    assert!(app.click(Role::Button, "Sign in"));
+    assert!(matches!(app.state().account, Account::SigningIn(_)));
+    shot(&mut app, "sign-in");
+    assert!(app.find_text("Sign in to FF.ST").is_some());
+    assert!(app.find_text("Contacting ff.st…").is_some());
+    assert!(app.click(Role::Button, "Cancel"));
+    assert!(matches!(app.state().account, Account::SignedOut));
+    app.render_once();
+    assert!(app.find_text("Sign in to FF.ST").is_none());
+}
+
+#[test]
+fn a_narrow_window_takes_fewer_columns() {
+    let mut app = crate::build({
+        let mut state = State::new(Images::new(0));
+        let home = state.pages[0].id;
+        state.videos_loaded(home, 0, videos(1..7, 1));
+        state
+    })
+    .logical_size(Size::new(640.0, 700.0));
+    app.render_once();
+    shot(&mut app, "narrow");
+    // Two columns fit: the third video starts the second row.
+    assert!(click_card(&mut app, 2));
+    let PageKind::Media(page) = top(&app) else {
+        panic!("the card didn't open: {:?}", top(&app));
+    };
+    assert_eq!(page.key, "key3");
+}
+
+/// The app against the real platform, off-screen: the home feed and its
+/// pictures arrive through the worker threads, a card opens its page, and
+/// the page's own requests come back. `cargo test live -- --ignored`.
+#[test]
+#[ignore = "talks to ff.st"]
+fn live_the_home_feed_and_a_media_page_load() {
+    use std::time::{Duration, Instant};
+
+    /// Run what the workers send back until `done` or a minute passed.
+    fn wait_for(app: &mut App<State>, what: &str, done: impl Fn(&App<State>) -> bool) {
+        let until = Instant::now() + Duration::from_secs(60);
+        while !done(app) {
+            assert!(Instant::now() < until, "timed out waiting for {what}");
+            app.run_pending();
+            app.render_once();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    stipple::anim::set_reduced_motion(Some(true));
+    let mut app = crate::build(State::new(Images::new(4)));
+    let handle = app.handle();
+    app.state_mut().attach(handle);
+    app.render_once();
+    wait_for(&mut app, "the home feed", |app| match top(app) {
+        PageKind::Feed(page) => !page.videos.items.is_empty(),
+        _ => false,
+    });
+    let PageKind::Feed(page) = top(&app) else {
+        unreachable!()
+    };
+    let first = page.videos.items[0].clone();
+    let thumbnail = first.thumbnail.clone().expect("a thumbnail");
+    let images = app.state().images.clone();
+    wait_for(&mut app, "the first thumbnail", |_| {
+        images.get(&thumbnail).is_some()
+    });
+    shot(&mut app, "live-home");
+
+    assert!(click_card(&mut app, 0));
+    wait_for(&mut app, "the media and its comments", |app| {
+        match top(app) {
+            PageKind::Media(page) => {
+                page.media.ready().is_some_and(|m| m.poster.is_some())
+                    && page.comments.ready().is_some()
+            }
+            _ => false,
+        }
+    });
+    let PageKind::Media(page) = top(&app) else {
+        unreachable!()
+    };
+    let media = page.media.ready().unwrap().clone();
+    assert_eq!(media.key, first.key);
+    let poster = media.poster.clone().unwrap();
+    wait_for(&mut app, "the poster", |_| images.get(&poster).is_some());
+    shot(&mut app, "live-media");
+
+    // Its channel, from the page.
+    let channel = media.channel.clone().expect("its channel");
+    assert!(app.click(Role::Button, &format!("Channel {}", channel.name)));
+    wait_for(&mut app, "the channel's videos", |app| match top(app) {
+        PageKind::Channel(page) => !page.videos.items.is_empty(),
+        _ => false,
+    });
+    shot(&mut app, "live-channel");
+}

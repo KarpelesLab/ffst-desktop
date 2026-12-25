@@ -1,0 +1,630 @@
+//! The FF.ST REST API: the calls the app makes and the objects they return.
+//!
+//! Every call blocks, so they are made on worker threads (see
+//! [`crate::app::State::run`]). The platform sends numbers as strings as
+//! often as not and leaves out or nulls what it has nothing for, so the
+//! objects are read field by field from the JSON instead of deserialized.
+
+use klbfw::{Client, Config, Response, RestError, Token, json};
+use serde_json::Value;
+
+/// The API and the site live on the same host.
+pub const HOST: &str = "ff.st";
+/// The OAuth2 application the app signs in as.
+pub const CLIENT_ID: &str = "oaap-egwi4i-jowz-bejg-g7dk-252e4jri";
+
+/// A card's picture: 16:9, large enough for a card on a HiDPI screen.
+const THUMBNAIL: &str = "scale_crop=480x270&format=jpeg&quality=85&alias=thumbnail";
+/// The picture a media page shows where its player goes.
+const POSTER: &str = "scale=1280x720&format=jpeg&quality=85&alias=poster";
+/// A playlist's cover (they are portrait).
+const COVER: &str = "scale_crop=160x240&format=jpeg&quality=85&alias=thumb";
+
+/// How many cards a page of results holds.
+pub const PAGE_SIZE: u32 = 24;
+
+/// What went wrong, in words the window can show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Error {
+    pub message: String,
+    /// The platform wasn't reached at all (as opposed to it saying no).
+    pub network: bool,
+}
+
+impl Error {
+    pub fn new(message: impl Into<String>) -> Self {
+        Error {
+            message: message.into(),
+            network: false,
+        }
+    }
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl From<RestError> for Error {
+    fn from(e: RestError) -> Self {
+        let network = matches!(e, RestError::Transport(_) | RestError::Io(_));
+        let message = match e {
+            RestError::Api { message, .. } => message,
+            RestError::LoginRequired | RestError::NoRefreshToken => {
+                "Please sign in to do this.".into()
+            }
+            RestError::Transport(e) => format!("Couldn't reach {HOST}: {e}"),
+            RestError::Http { status, .. } => format!("{HOST} answered with HTTP {status}."),
+            other => other.to_string(),
+        };
+        Error { message, network }
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// The order of a feed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Sort {
+    #[default]
+    Latest,
+    Liked,
+    Viewed,
+}
+
+impl Sort {
+    pub const ALL: [Sort; 3] = [Sort::Latest, Sort::Liked, Sort::Viewed];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Sort::Latest => "Latest",
+            Sort::Liked => "Most liked",
+            Sort::Viewed => "Most viewed",
+        }
+    }
+
+    fn param(self) -> &'static str {
+        match self {
+            Sort::Latest => "Published:desc",
+            Sort::Liked => "Likes:desc",
+            Sort::Viewed => "Views:desc",
+        }
+    }
+}
+
+/// Which videos a feed lists.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Feed {
+    pub sort: Sort,
+    /// Words to search for; empty lists everything.
+    pub search: String,
+    /// Only this channel's videos (its `Channel__`).
+    pub channel: Option<String>,
+}
+
+/// One page of a listing.
+#[derive(Debug, Clone, Default)]
+pub struct Page<T> {
+    pub items: Vec<T>,
+    pub pages: u32,
+    pub total: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Channel {
+    /// `Channel__`.
+    pub id: String,
+    /// The name in its address: `ff.st/@key`.
+    pub key: String,
+    pub name: String,
+    pub description: String,
+    pub icon: Option<String>,
+    pub likes: u64,
+    pub liked: bool,
+    pub followers: u64,
+    pub followed: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Media {
+    /// `Channel_Media__`.
+    pub id: String,
+    pub channel_id: String,
+    /// The name in its address: `ff.st/@channel/key`.
+    pub key: String,
+    pub name: String,
+    pub description: String,
+    /// Seconds.
+    pub duration: f64,
+    pub views: u64,
+    /// Unix time it was published (or created, if never published).
+    pub published: i64,
+    pub thumbnail: Option<String>,
+    pub poster: Option<String>,
+    pub likes: u64,
+    pub liked: bool,
+    pub comments: u64,
+    /// What `Social/Comment` lists this media's comments by.
+    pub comments_key: String,
+    pub short_link: Option<String>,
+    pub channel: Option<Channel>,
+}
+
+impl Media {
+    /// The page for this media on the site.
+    pub fn web_url(&self) -> String {
+        match &self.channel {
+            Some(c) => format!("https://{HOST}/@{}/{}", c.key, self.key),
+            None => self
+                .short_link
+                .clone()
+                .unwrap_or_else(|| format!("https://{HOST}/")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Playlist {
+    /// `Channel_Playlist__`.
+    pub id: String,
+    pub channel_id: String,
+    pub key: String,
+    pub name: String,
+    pub items: u64,
+    pub cover: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Comment {
+    pub author: String,
+    pub message: String,
+    /// Unix time.
+    pub date: i64,
+    pub likes: u64,
+}
+
+/// The signed-in user.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct User {
+    pub name: String,
+}
+
+/// The API as one user (or nobody) sees it. Clones share the token, so a
+/// renewal by one is used by all.
+#[derive(Clone)]
+pub struct Api {
+    client: Client,
+    /// What tells one sign-in from the next (see [`Api::same_session`]).
+    session: std::sync::Arc<()>,
+}
+
+impl std::fmt::Debug for Api {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Api")
+            .field("signed_in", &self.signed_in())
+            .finish()
+    }
+}
+
+impl Api {
+    /// The API with nobody signed in: public listings and pages only.
+    pub fn anonymous() -> Self {
+        Api {
+            client: Client::with_config(Config::for_host(HOST)),
+            session: Default::default(),
+        }
+    }
+
+    /// The API as the user `token` belongs to. `renewed` hears each new
+    /// token the platform issues in its place (on any thread).
+    pub fn with_token(token: Token, renewed: impl Fn(&Token) + Send + Sync + 'static) -> Self {
+        Api {
+            client: Client::with_config(Config::for_host(HOST))
+                .with_token(token)
+                .on_token_renewed(renewed),
+            session: Default::default(),
+        }
+    }
+
+    /// Whether `other` is a clone of this one: the same user's sign-in, not
+    /// a later one or none.
+    pub fn same_session(&self, other: &Api) -> bool {
+        std::sync::Arc::ptr_eq(&self.session, &other.session)
+    }
+
+    pub fn signed_in(&self) -> bool {
+        self.client.token().is_some()
+    }
+
+    fn get(&self, path: &str, params: Value) -> Result<Response> {
+        Ok(self.client.do_request(path, "GET", params)?)
+    }
+
+    fn post(&self, path: &str, params: Value) -> Result<Response> {
+        Ok(self.client.do_request(path, "POST", params)?)
+    }
+
+    /// A page of a feed, filtered by the content preferences of `profile`
+    /// (a [`media_profile`](Self::media_profile)) when there is one.
+    pub fn feed(&self, feed: &Feed, page: u32, profile: Option<&str>) -> Result<Page<Media>> {
+        let mut params = json!({
+            "_expand": "/data/Channel",
+            "image_variation": THUMBNAIL,
+            "results_per_page": PAGE_SIZE,
+            "page_no": page,
+            "sort": feed.sort.param(),
+            "query": {},
+        });
+        let search = feed.search.trim();
+        if !search.is_empty() {
+            params["query"] = json!({ "All": search });
+        }
+        if let Some(channel) = &feed.channel {
+            params["Channel__"] = json!(channel);
+        }
+        if let Some(profile) = profile {
+            params["Media_Profile__"] = json!(profile);
+        }
+        let r = self.get("Channel/Media:search", params)?;
+        let items = r.get("data").and_then(Value::as_array);
+        Ok(page_of(&r, items.map(Vec::as_slice), media))
+    }
+
+    /// A channel, by its key (`VP-NET`) or its id.
+    pub fn channel(&self, key: &str) -> Result<Channel> {
+        let r = self.get(&format!("Channel/{key}"), json!({}))?;
+        Ok(channel(r.data.as_ref().unwrap_or(&Value::Null)))
+    }
+
+    /// A channel's public playlists.
+    pub fn playlists(&self, channel_id: &str) -> Result<Vec<Playlist>> {
+        let r = self.get(
+            "Channel/Playlist",
+            json!({
+                "Channel__": channel_id,
+                "Visibility": "public",
+                "results_per_page": 100,
+                "image_variation": [COVER],
+            }),
+        )?;
+        Ok(list(r.data.as_ref(), playlist))
+    }
+
+    /// A page of what a playlist holds, in its order.
+    pub fn playlist_items(
+        &self,
+        channel_id: &str,
+        playlist_id: &str,
+        page: u32,
+    ) -> Result<Page<Media>> {
+        let r = self.get(
+            &format!("Channel/{channel_id}/Playlist/{playlist_id}/Item"),
+            json!({
+                "_expand": "/Channel_Media,/Channel_Media/Channel",
+                "image_variation": THUMBNAIL,
+                "results_per_page": PAGE_SIZE,
+                "page_no": page,
+            }),
+        )?;
+        let items = r.data.as_ref().and_then(Value::as_array);
+        Ok(page_of(&r, items.map(Vec::as_slice), |item| {
+            media(&item["Channel_Media"])
+        }))
+    }
+
+    /// One media with its channel, by the channel's key or id and its key.
+    pub fn media(&self, channel: &str, key: &str) -> Result<Media> {
+        let r = self.get(
+            &format!("Channel/{channel}/Media/{key}"),
+            json!({ "_expand": "/Channel", "image_variation": [THUMBNAIL, POSTER] }),
+        )?;
+        Ok(media(r.data.as_ref().unwrap_or(&Value::Null)))
+    }
+
+    /// The comments on a media, by its [`Media::comments_key`].
+    pub fn comments(&self, key: &str) -> Result<Vec<Comment>> {
+        let r = self.get("Social/Comment", json!({ "key": key }))?;
+        Ok(list(r.data.as_ref(), comment))
+    }
+
+    pub fn post_comment(&self, media: &Media, message: &str) -> Result<()> {
+        let path = format!("Channel/{}/Media/{}:comment", media.channel_id, media.id);
+        self.post(&path, json!({ "message": message }))?;
+        Ok(())
+    }
+
+    /// Like a media, or take the like back.
+    pub fn like_media(&self, media: &Media, like: bool) -> Result<()> {
+        let verb = if like { "like" } else { "unlike" };
+        let path = format!("Channel/{}/Media/{}:{verb}", media.channel_id, media.id);
+        self.post(&path, json!({}))?;
+        Ok(())
+    }
+
+    /// Follow a channel, or stop following it.
+    pub fn follow_channel(&self, channel_id: &str, follow: bool) -> Result<()> {
+        let verb = if follow { "follow" } else { "unfollow" };
+        self.post(&format!("Channel/{channel_id}:{verb}"), json!({}))?;
+        Ok(())
+    }
+
+    /// The channels the user follows.
+    pub fn following(&self) -> Result<Vec<Channel>> {
+        let r = self.get("Channel", json!({ "Followed": true }))?;
+        Ok(list(r.data.as_ref(), channel))
+    }
+
+    /// The signed-in user's media profile: what holds their content
+    /// preferences (which audiences they want listed), by its id.
+    pub fn media_profile(&self) -> Result<Option<String>> {
+        let r = self.get("Media/Profile/@", json!({}))?;
+        Ok(r.data.as_ref().and_then(|d| optional(d, "Media_Profile__")))
+    }
+
+    /// Who is signed in; `None` when the token is nobody's.
+    pub fn user(&self) -> Result<Option<User>> {
+        let r = self.get("User:get", json!({}))?;
+        Ok(r.data.as_ref().filter(|d| d.is_object()).map(user))
+    }
+}
+
+/// A string field: text as it is, a number as its digits, anything else
+/// empty.
+fn text(v: &Value, key: &str) -> String {
+    match &v[key] {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// A string field that may be missing.
+fn optional(v: &Value, key: &str) -> Option<String> {
+    Some(text(v, key)).filter(|s| !s.is_empty())
+}
+
+/// A number, sent as one or as a string of one.
+fn number(v: &Value) -> f64 {
+    match v {
+        Value::Number(n) => n.as_f64().unwrap_or(0.0),
+        Value::String(s) => s.trim().parse().unwrap_or(0.0),
+        _ => 0.0,
+    }
+}
+
+fn count(v: &Value) -> u64 {
+    number(v).max(0.0) as u64
+}
+
+/// Whether a `Liked` / `Followed` field says yes: the platform sends null
+/// for no (and for nobody signed in), and a flag or a date for yes.
+fn flag(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::String(s) => !matches!(s.as_str(), "" | "0" | "N" | "false"),
+        Value::Number(n) => n.as_f64() != Some(0.0),
+        _ => true,
+    }
+}
+
+/// A platform timestamp (`{unix: …, iso: …}`) as Unix seconds.
+fn unix(v: &Value) -> i64 {
+    number(&v["unix"]) as i64
+}
+
+fn list<T>(data: Option<&Value>, read: impl Fn(&Value) -> T) -> Vec<T> {
+    data.and_then(Value::as_array)
+        .map(|items| items.iter().map(read).collect())
+        .unwrap_or_default()
+}
+
+fn page_of<T>(r: &Response, items: Option<&[Value]>, read: impl Fn(&Value) -> T) -> Page<T> {
+    let paging = r.paging.as_ref().unwrap_or(&Value::Null);
+    Page {
+        items: items.unwrap_or_default().iter().map(read).collect(),
+        pages: count(&paging["page_max"]) as u32,
+        total: count(&paging["count"]),
+    }
+}
+
+fn channel(v: &Value) -> Channel {
+    Channel {
+        id: text(v, "Channel__"),
+        key: text(v, "Key"),
+        name: text(v, "Name"),
+        description: text(v, "Description"),
+        icon: optional(v, "Icon"),
+        likes: count(&v["Likes"]["Like_Count"]),
+        liked: flag(&v["Likes"]["Liked"]),
+        followers: count(&v["Follows"]["Follow_Count"]),
+        followed: flag(&v["Follows"]["Followed"]),
+    }
+}
+
+fn media(v: &Value) -> Media {
+    let preview = &v["Preview"][0]["Media"];
+    let published = match unix(&v["Published"]) {
+        0 => unix(&v["Created"]),
+        at => at,
+    };
+    Media {
+        id: text(v, "Channel_Media__"),
+        channel_id: text(v, "Channel__"),
+        key: text(v, "Key"),
+        name: text(v, "Name"),
+        description: text(v, "Description"),
+        duration: number(&v["Duration"]),
+        views: count(&v["Views"]),
+        published,
+        thumbnail: optional(preview, "thumbnail").or_else(|| optional(preview, "Url")),
+        poster: optional(preview, "poster"),
+        likes: count(&v["Likes"]["Like_Count"]),
+        liked: flag(&v["Likes"]["Liked"]),
+        comments: count(&v["Comments"]["Comment_Count"]),
+        comments_key: text(&v["Comments"], "Key"),
+        short_link: optional(v, "ShortLink"),
+        channel: v["Channel"].is_object().then(|| channel(&v["Channel"])),
+    }
+}
+
+fn playlist(v: &Value) -> Playlist {
+    let image = &v["Image"];
+    Playlist {
+        id: text(v, "Channel_Playlist__"),
+        channel_id: text(v, "Channel__"),
+        key: text(v, "Key"),
+        name: text(v, "Name"),
+        items: count(&v["Items"]),
+        cover: optional(image, "thumb").or_else(|| optional(image, "Url")),
+    }
+}
+
+fn comment(v: &Value) -> Comment {
+    Comment {
+        author: text(&v["Profile"], "Display_Name"),
+        message: text(v, "Message"),
+        date: unix(&v["Date"]),
+        likes: count(&v["Likes"]["Like_Count"]),
+    }
+}
+
+fn user(v: &Value) -> User {
+    let name = [
+        text(&v["Profile"], "Display_Name"),
+        text(v, "Display_Name"),
+        text(v, "Email"),
+    ]
+    .into_iter()
+    .find(|s| !s.is_empty())
+    .unwrap_or_else(|| "Account".into());
+    User { name }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A media as `Channel/Media:search` sends it: numbers as strings, nulls
+    /// for what nobody signed in has.
+    #[test]
+    fn media_reads_the_platforms_shapes() {
+        let v = json!({
+            "Channel_Media__": "chmed-1", "Channel__": "chan-1", "Key": "Cy1R0b",
+            "Name": "A video", "Description": null,
+            "Duration": "228.345011", "Views": "119",
+            "Created": {"unix": 1791820000}, "Published": {"unix": 1791820479},
+            "Preview": [{"Media": {"Url": "https://x/full", "thumbnail": "https://x/thumb"}}],
+            "Likes": {"Like_Count": 3, "Liked": null},
+            "Comments": {"Comment_Count": "2", "Key": "chmed-1.abc"},
+            "ShortLink": "https://tik.jp/aTLwF",
+            "Channel": {"Channel__": "chan-1", "Key": "VP-NET", "Name": "VP.NET",
+                "Follows": {"Follow_Count": 4, "Followed": true}},
+        });
+        let m = media(&v);
+        assert_eq!(m.key, "Cy1R0b");
+        assert_eq!(m.description, "");
+        assert!((m.duration - 228.345011).abs() < 1e-9);
+        assert_eq!((m.views, m.likes, m.comments), (119, 3, 2));
+        assert_eq!(m.published, 1791820479);
+        assert_eq!(m.thumbnail.as_deref(), Some("https://x/thumb"));
+        assert_eq!(m.poster, None);
+        assert!(!m.liked);
+        let c = m.channel.as_ref().unwrap();
+        assert!(c.followed);
+        assert_eq!(c.followers, 4);
+        assert_eq!(m.web_url(), "https://ff.st/@VP-NET/Cy1R0b");
+    }
+
+    /// With no `Published` date the creation date stands in, and a missing
+    /// preview leaves the pictures out.
+    #[test]
+    fn media_without_dates_or_previews() {
+        let m = media(&json!({"Key": "k", "Created": {"unix": 5}, "Preview": []}));
+        assert_eq!(m.published, 5);
+        assert_eq!(m.thumbnail, None);
+        assert_eq!(m.channel, None);
+    }
+
+    #[test]
+    fn user_name_falls_back() {
+        let named = json!({"Profile": {"Display_Name": "Mark"}, "Email": "m@example.com"});
+        assert_eq!(user(&named).name, "Mark");
+        assert_eq!(
+            user(&json!({"Email": "m@example.com"})).name,
+            "m@example.com"
+        );
+        assert_eq!(user(&json!({})).name, "Account");
+    }
+}
+
+/// The calls the app makes, against the real platform: `cargo test live --
+/// --ignored`. Read-only, as nobody.
+#[cfg(test)]
+mod live {
+    use super::*;
+
+    #[test]
+    #[ignore = "talks to ff.st"]
+    fn live_public_calls_answer_in_the_shapes_the_app_reads() {
+        let api = Api::anonymous();
+        let page = api.feed(&Feed::default(), 1, None).expect("the feed");
+        assert_eq!(page.items.len(), PAGE_SIZE as usize);
+        assert!(page.pages > 1 && page.total > u64::from(PAGE_SIZE));
+        let first = &page.items[0];
+        assert!(!first.key.is_empty() && !first.name.is_empty() && !first.id.is_empty());
+        assert!(first.duration > 0.0 && first.published > 1_600_000_000);
+        assert!(
+            first
+                .thumbnail
+                .as_deref()
+                .is_some_and(|u| u.starts_with("https://"))
+        );
+        let channel = first.channel.clone().expect("the feed expands channels");
+        assert!(!channel.key.is_empty() && !channel.name.is_empty());
+
+        // Sorted by views, the first has at least as many as the last.
+        let viewed = Feed {
+            sort: Sort::Viewed,
+            ..Feed::default()
+        };
+        let by_views = api.feed(&viewed, 1, None).expect("by views");
+        assert!(by_views.items[0].views >= by_views.items.last().unwrap().views);
+
+        // Searching for a word of a title finds that video.
+        let word = first
+            .name
+            .split_whitespace()
+            .max_by_key(|w| w.len())
+            .unwrap();
+        let search = Feed {
+            search: word.to_string(),
+            ..Feed::default()
+        };
+        let found = api.feed(&search, 1, None).expect("the search");
+        assert!(found.total < page.total, "{word:?} matched everything");
+        assert!(!found.items.is_empty(), "{word:?} matched nothing");
+
+        let same = api.channel(&channel.key).expect("the channel");
+        assert_eq!(same.id, channel.id);
+        let theirs = Feed {
+            channel: Some(channel.id.clone()),
+            ..Feed::default()
+        };
+        let videos = api.feed(&theirs, 1, None).expect("the channel's videos");
+        assert!(videos.items.iter().all(|m| m.channel_id == channel.id));
+        api.playlists(&channel.id).expect("the channel's playlists");
+
+        let whole = api.media(&channel.key, &first.key).expect("the media");
+        assert_eq!(whole.id, first.id);
+        assert!(whole.poster.is_some() && whole.thumbnail.is_some());
+        assert!(!whole.comments_key.is_empty());
+        api.comments(&whole.comments_key).expect("its comments");
+
+        assert_eq!(api.user().expect("nobody"), None);
+        // Nobody has no preferences to ask for.
+        assert!(api.media_profile().is_err());
+        assert!(!api.signed_in());
+    }
+}

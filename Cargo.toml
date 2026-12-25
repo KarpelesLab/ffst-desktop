@@ -1,0 +1,28 @@
+[package]
+name = "ffst-desktop"
+description = "FF.ST desktop app"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+repository = "https://github.com/KarpelesLab/ffst-desktop"
+publish = false
+
+[dependencies]
+# UI toolkit: windowing, rendering, widgets, secure storage, opening URLs.
+stipple = "0.0.12"
+# The platform's REST client: requests, OAuth2 token renewal.
+klbfw = "0.2"
+# HTTP for everything that isn't the REST API: thumbnails, playlists, segments.
+rsurl = "0.1.23"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# The software rasterizer and the image decoders are far too slow unoptimized
+# to judge the UI by; the app's own code stays quick to rebuild.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+debug = "line-tables-only"
