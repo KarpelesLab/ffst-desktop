@@ -188,7 +188,10 @@ pub enum Playback {
 
 #[derive(Debug)]
 pub struct PlaylistPage {
+    /// Opened from an address, only its key and its channel's (standing
+    /// for the ids) until the platform described it: see `described`.
     pub playlist: Playlist,
+    pub described: bool,
     pub channel_name: String,
     pub videos: Videos,
 }
@@ -434,6 +437,12 @@ impl State {
             self.home();
             return;
         }
+        // An address of the site (`@channel/video`, a link pasted) is a
+        // place to go to, not words to look for.
+        if self.open_address(&search) {
+            self.search.set_text("");
+            return;
+        }
         // Searching again from the results replaces them.
         let results = match &self.top().kind {
             PageKind::Feed(p) if !p.feed.search.is_empty() => Some(self.top().id),
@@ -508,7 +517,7 @@ impl State {
         match route::route(address) {
             Some(Route::Home) => self.home(),
             Some(Route::Channel(channel)) => self.open_channel(channel),
-            Some(Route::Playlists(channel)) => self.open_channel_on(channel, ChannelTab::Playlists),
+            Some(Route::Playlist(channel, key)) => self.open_playlist_at(channel, key),
             Some(Route::Media(channel, key)) => self.open_media_at(channel, key),
             None => return false,
         }
@@ -522,7 +531,8 @@ impl State {
             PageKind::Feed(p) => Some(p.feed.search.as_str()),
             PageKind::Channel(p) => p.channel.ready().map(|c| c.name.as_str()),
             PageKind::Media(p) => p.media.ready().map(|m| m.name.as_str()),
-            PageKind::Playlist(p) => Some(p.playlist.name.as_str()),
+            PageKind::Playlist(p) if p.described => Some(p.playlist.name.as_str()),
+            PageKind::Playlist(p) => Some(p.playlist.key.as_str()),
             PageKind::Following(_) => Some("Following"),
         };
         match page {
@@ -534,10 +544,60 @@ impl State {
     pub fn open_playlist(&mut self, playlist: Playlist, channel_name: String) {
         let id = self.push(PageKind::Playlist(PlaylistPage {
             playlist,
+            described: true,
             channel_name,
             videos: Videos::new(),
         }));
         self.load_videos(id);
+    }
+
+    /// Open a playlist known by its address only. The platform takes the
+    /// keys where it takes ids, so its videos load at once, and what it is
+    /// called arrives beside them.
+    pub fn open_playlist_at(&mut self, channel: String, key: String) {
+        let id = self.push(PageKind::Playlist(PlaylistPage {
+            playlist: Playlist {
+                id: key.clone(),
+                channel_id: channel.clone(),
+                key: key.clone(),
+                ..Playlist::default()
+            },
+            described: false,
+            channel_name: channel.clone(),
+            videos: Videos::new(),
+        }));
+        self.load_videos(id);
+        self.run(
+            move |api| (api.playlist(&channel, &key), api.channel(&channel)),
+            move |s, (playlist, channel)| s.playlist_described(id, playlist, channel),
+        );
+    }
+
+    /// (Failing, the page keeps the keys for names: the videos' own
+    /// request says what went wrong.)
+    pub(crate) fn playlist_described(
+        &mut self,
+        page_id: u64,
+        playlist: api::Result<Playlist>,
+        channel: api::Result<Channel>,
+    ) {
+        let Some(PageKind::Playlist(page)) = self.page_mut(page_id).map(|p| &mut p.kind) else {
+            return;
+        };
+        if let Ok(playlist) = playlist {
+            // Keep asking for its videos the way the first page was.
+            page.playlist = Playlist {
+                id: page.playlist.id.clone(),
+                channel_id: page.playlist.channel_id.clone(),
+                ..playlist
+            };
+            page.described = true;
+        }
+        if let Ok(channel) = channel
+            && !channel.name.is_empty()
+        {
+            page.channel_name = channel.name;
+        }
     }
 
     pub fn open_following(&mut self) {
@@ -1515,6 +1575,61 @@ mod tests {
         s.search.set_text("  ");
         s.submit_search();
         assert_eq!(s.pages.len(), 1);
+    }
+
+    #[test]
+    fn an_address_in_the_search_field_is_gone_to() {
+        let mut s = state();
+        s.search.set_text(" @DotKino/~U2Mcee ");
+        s.submit_search();
+        assert_eq!(s.search.text(), "");
+        let id = s.top().id;
+        match &s.top().kind {
+            PageKind::Playlist(p) => {
+                assert_eq!(
+                    (p.playlist.channel_id.as_str(), p.playlist.id.as_str()),
+                    ("DotKino", "U2Mcee")
+                );
+                assert!(!p.described);
+            }
+            other => panic!("not the playlist: {other:?}"),
+        }
+        assert_eq!(s.title(), "U2Mcee - FF.ST");
+        s.playlist_described(
+            id,
+            Ok(Playlist {
+                id: "chpls-1".into(),
+                channel_id: "chan-1".into(),
+                key: "U2Mcee".into(),
+                name: "A Series".into(),
+                items: 24,
+                cover: None,
+            }),
+            Err(api::Error::new("No network")),
+        );
+        match &s.top().kind {
+            PageKind::Playlist(p) => {
+                assert_eq!(p.playlist.items, 24);
+                assert_eq!(p.playlist.id, "U2Mcee");
+                assert_eq!(p.channel_name, "DotKino");
+            }
+            other => panic!("not the playlist: {other:?}"),
+        }
+        assert_eq!(s.title(), "A Series - FF.ST");
+
+        for (address, page) in [
+            ("https://ff.st/@VP-NET/Cy1R0b", "media"),
+            ("@VP-NET", "channel"),
+        ] {
+            s.search.set_text(address);
+            s.submit_search();
+            let is = match &s.top().kind {
+                PageKind::Media(_) => "media",
+                PageKind::Channel(_) => "channel",
+                _ => "other",
+            };
+            assert_eq!(is, page);
+        }
     }
 
     #[test]

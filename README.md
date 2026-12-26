@@ -11,7 +11,9 @@ and [rsurl](https://github.com/KarpelesLab/rsurl) (HTTP).
 ## What it does
 
 - The home feed, by date, likes or views, loading more as you scroll.
-- Search.
+- Search. An address of the site typed there (`@channel`, `@channel/video`,
+  `@channel/~playlist`, or a link pasted) opens that page instead, unlisted
+  playlists included.
 - A video's page: the video playing, what it is, its channel, its comments.
 - A channel's page: its videos and its playlists.
 - Signed in: like videos, follow channels, comment, and the list of channels

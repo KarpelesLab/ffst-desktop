@@ -10,8 +10,9 @@ pub enum Route {
     Channel(String),
     /// `ff.st/@channel/media`
     Media(String, String),
-    /// `ff.st/@channel/~playlist…`: the channel's playlists.
-    Playlists(String),
+    /// `ff.st/@channel/~playlist`, whichever of its videos the address
+    /// goes on to name.
+    Playlist(String, String),
 }
 
 /// The page for `address`: a link to the site (`https://ff.st/@a/b`,
@@ -43,7 +44,10 @@ pub fn route(address: &str) -> Option<Route> {
     let channel = first.strip_prefix('@').filter(|c| !c.is_empty())?;
     Some(match parts.next() {
         None => Route::Channel(channel.into()),
-        Some(part) if part.starts_with('~') => Route::Playlists(channel.into()),
+        Some(part) if part.starts_with('~') => match &part[1..] {
+            "" => return None,
+            playlist => Route::Playlist(channel.into(), playlist.into()),
+        },
         Some(media) => Route::Media(channel.into(), media.into()),
     })
 }
@@ -65,9 +69,10 @@ mod tests {
         assert_eq!(route("https://ff.st/@VP-NET"), channel);
         assert_eq!(route("@VP-NET"), channel);
 
-        let playlists = Some(Route::Playlists("fyx".into()));
-        assert_eq!(route("https://ff.st/@fyx/~ECzpiB"), playlists);
-        assert_eq!(route("https://ff.st/@fyx/~ECzpiB/3"), playlists);
+        let playlist = Some(Route::Playlist("fyx".into(), "ECzpiB".into()));
+        assert_eq!(route("https://ff.st/@fyx/~ECzpiB"), playlist);
+        assert_eq!(route("https://ff.st/@fyx/~ECzpiB/3"), playlist);
+        assert_eq!(route("@fyx/~ECzpiB"), playlist);
 
         assert_eq!(route("https://ff.st"), Some(Route::Home));
         assert_eq!(route("https://ff.st/?x=1"), Some(Route::Home));
@@ -79,6 +84,7 @@ mod tests {
         assert_eq!(route("https://ff.st.example.com/@VP-NET"), None);
         assert_eq!(route("https://ff.st/following"), None);
         assert_eq!(route("https://ff.st/@"), None);
+        assert_eq!(route("@fyx/~"), None);
         assert_eq!(route("--help"), None);
         assert_eq!(route(""), None);
     }

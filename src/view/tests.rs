@@ -366,10 +366,12 @@ fn addresses_on_the_site_open_their_pages() {
     assert_eq!(app.state().title(), format!("{} - FF.ST", media(7).name));
 
     assert!(app.state_mut().open_address("ff.st/@sample/~pl/2"));
-    let PageKind::Channel(page) = top(&app) else {
-        panic!("not the channel: {:?}", top(&app));
+    let PageKind::Playlist(page) = top(&app) else {
+        panic!("not the playlist: {:?}", top(&app));
     };
-    assert_eq!(page.tab, ChannelTab::Playlists);
+    assert_eq!(page.playlist.key, "pl");
+    app.render_once();
+    assert!(app.find_text("Playlist · sample").is_some());
     assert!(!app.state_mut().open_address("https://example.com/@sample"));
     assert_eq!(app.state().pages.len(), 3);
 }

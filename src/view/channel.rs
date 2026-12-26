@@ -113,16 +113,25 @@ fn playlists(state: &State, cx: &mut Cx<State>, channel: &Channel, list: &[Playl
 
 pub fn playlist(state: &State, cx: &mut Cx<State>, page_id: u64, page: &PlaylistPage) -> Element {
     let theme = *cx.theme();
-    let head = column(vec![
-        heading(cx, page.playlist.name.clone()).ellipsis(Ellipsis::End),
-        caption(
-            cx,
+    // Opened from its address, it is its key until the platform names it.
+    let (name, about) = if page.described {
+        (
+            page.playlist.name.clone(),
             format!(
                 "Playlist · {} · {}",
                 page.channel_name,
                 format::plural(page.playlist.items, "video", "videos")
             ),
-        ),
+        )
+    } else {
+        (
+            page.playlist.key.clone(),
+            format!("Playlist · {}", page.channel_name),
+        )
+    };
+    let head = column(vec![
+        heading(cx, name).ellipsis(Ellipsis::End),
+        caption(cx, about),
     ])
     .gap(4.0)
     .padding(Insets::new(theme.spacing.md, PAD, theme.spacing.md, PAD));

@@ -331,6 +331,16 @@ impl Api {
         Ok(list(r.data.as_ref(), playlist))
     }
 
+    /// A playlist of a channel, each by its key or its id. Unlike
+    /// [`playlists`](Self::playlists), this also finds an unlisted one.
+    pub fn playlist(&self, channel: &str, key: &str) -> Result<Playlist> {
+        let r = self.get(
+            &format!("Channel/{channel}/Playlist/{key}"),
+            json!({ "image_variation": [COVER] }),
+        )?;
+        Ok(playlist(r.data.as_ref().unwrap_or(&Value::Null)))
+    }
+
     /// A page of what a playlist holds, in its order.
     pub fn playlist_items(
         &self,
@@ -653,6 +663,32 @@ mod tests {
 #[cfg(test)]
 mod live {
     use super::*;
+
+    /// A playlist is found, and its videos listed, by the keys its address
+    /// holds. `FFST_PLAYLIST=@channel/~playlist` names the one to ask for.
+    #[test]
+    #[ignore = "talks to ff.st"]
+    fn live_a_playlist_answers_to_its_address() {
+        let Ok(address) = std::env::var("FFST_PLAYLIST") else {
+            return;
+        };
+        let Some(crate::route::Route::Playlist(channel, key)) = crate::route::route(&address)
+        else {
+            panic!("not a playlist's address: {address}");
+        };
+        let api = Api::anonymous();
+        let playlist = api.playlist(&channel, &key).expect("the playlist");
+        assert_eq!(playlist.key, key);
+        assert!(!playlist.name.is_empty() && playlist.items > 0);
+        let page = api.playlist_items(&channel, &key, 1).expect("its videos");
+        assert_eq!(page.total, playlist.items);
+        assert!(
+            page.items
+                .iter()
+                .all(|m| !m.key.is_empty() && !m.name.is_empty())
+        );
+        println!("{} · {} videos", playlist.name, playlist.items);
+    }
 
     #[test]
     #[ignore = "talks to ff.st"]
