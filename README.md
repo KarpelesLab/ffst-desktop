@@ -52,6 +52,11 @@ pictures aren't there yet.
 
 - In full screen on Linux the menu bar stays above the picture
   ([stipple#127](https://github.com/KarpelesLab/stipple/issues/127)).
+- No subtitles yet. The site's are mostly ASS files with their fonts:
+  reading one as plain cues is
+  [stipple#129](https://github.com/KarpelesLab/stipple/issues/129), drawing
+  it as typeset is
+  [stipple#130](https://github.com/KarpelesLab/stipple/issues/130).
 - The playlists are read by the app until OxideAV does
   ([oxideav-workspace#11](https://github.com/OxideAV/oxideav-workspace/issues/11)).
 
