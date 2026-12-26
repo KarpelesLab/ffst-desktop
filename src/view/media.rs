@@ -1,9 +1,8 @@
-//! A media's page: its picture where the player goes, what it is, whose it
-//! is, and its comments.
+//! A media's page: the video, what it is, whose it is, and its comments.
 
 use stipple::prelude::*;
 
-use super::{PAD, avatar, caption, failure, follow_button, link, loading};
+use super::{PAD, avatar, caption, failure, follow_button, link, loading, stage};
 use crate::api::{Comment, Media};
 use crate::app::{Loadable, MediaPage, State};
 use crate::format;
@@ -21,8 +20,28 @@ pub fn view(state: &State, cx: &mut Cx<State>, page_id: u64, page: &MediaPage) -
     let window = cx.window_size();
     let width = (window.width - 2.0 * PAD - 14.0).clamp(280.0, MAX_WIDTH);
 
+    // The picture in its own shape, as large as fits with the title still
+    // in view under it; the page's column is as wide as the picture.
+    let shape = match (media.width, media.height) {
+        (w, h) if w > 0 && h > 0 => (f64::from(w) / f64::from(h)).clamp(0.5, 2.4),
+        _ => 16.0 / 9.0,
+    };
+    let tallest = (window.height - 220.0 - stage::BAR).max(180.0);
+    let width = width.min((tallest * shape).round()).max(280.0);
+    let picture = (width / shape).round();
+    let video = stage::stage(
+        state,
+        cx,
+        page_id,
+        page,
+        Some(media),
+        Some(Size::new(width, picture + stage::BAR)),
+    )
+    .radius(12.0)
+    .clip();
+
     let mut parts = vec![
-        stage(state, cx, media, width, window.height),
+        video,
         heading(cx, media.name.clone()).wrap().selectable(),
         about(cx, media),
         people(state, cx, page_id, media),
@@ -39,46 +58,6 @@ pub fn view(state: &State, cx: &mut Cx<State>, page_id: u64, page: &MediaPage) -
             .align(Align::Start, Align::Center)
             .padding(Insets::uniform(PAD)),
     ])
-}
-
-/// Where the video plays: for now its picture, and the way to watch it.
-fn stage(state: &State, cx: &mut Cx<State>, media: &Media, width: f64, window: f64) -> Element {
-    let theme = *cx.theme();
-    // As large as fits with the title still in view under it.
-    let height = (width * 9.0 / 16.0)
-        .min((window - 220.0).max(180.0))
-        .round();
-    // The card's picture stands in while the larger one loads.
-    let picture = [&media.poster, &media.thumbnail]
-        .into_iter()
-        .flatten()
-        .find_map(|url| state.images.get(url));
-    let mut layers = vec![Element::boxed(BoxStyle::filled(Color::BLACK))];
-    if let Some(picture) = picture {
-        layers.push(image(&picture).fit(ImageFit::Contain).opacity(0.55));
-    }
-    let url = media.web_url();
-    let watch = button(cx, "Watch on ff.st").on_tap(cx, move |s: &mut State| {
-        s.open_in_browser(&url);
-    });
-    let note = Element::text(
-        format!(
-            "{} · playing in the app is on its way",
-            format::duration(media.duration)
-        ),
-        theme.typography.caption,
-        Color::WHITE,
-    );
-    layers.push(
-        column(vec![watch, note])
-            .gap(theme.spacing.sm)
-            .align(Align::Center, Align::Center),
-    );
-    Element::layers(layers)
-        .width(width)
-        .height(height)
-        .radius(12.0)
-        .clip()
 }
 
 fn about(cx: &Cx<State>, media: &Media) -> Element {
@@ -116,6 +95,11 @@ fn people(state: &State, cx: &mut Cx<State>, page_id: u64, media: &Media) -> Ele
         items.push(follow_button(cx, channel));
     }
     items.push(spacer());
+    let url = media.web_url();
+    let site = Button::new("Open on ff.st")
+        .variant(Variant::Ghost)
+        .view(cx);
+    items.push(site.on_tap(cx, move |s: &mut State| s.open_in_browser(&url)));
     let (text, variant) = if media.liked {
         ("Liked", Variant::Primary)
     } else {

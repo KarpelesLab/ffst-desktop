@@ -4,19 +4,13 @@
 //! its accessibility tree and the state.
 //!
 //! With `FFST_SHOTS=dir` each step's frame is saved there as a PNG.
-//!
-//! The cards are clicked where they are laid out, not found by name: the
-//! rows of the list they are in hide what they hold from the accessibility
-//! tree (KarpelesLab/stipple#121).
 
 use stipple::prelude::*;
 
 use crate::api::{Channel, Comment, Media, Page as ApiPage, Playlist, User};
-use crate::app::{Account, ChannelTab, Loadable, PageKind, State};
+use crate::app::{Account, ChannelTab, Loadable, PageKind, Playback, State};
 use crate::auth::Kept;
 use crate::images::Images;
-
-use super::videos::card_center;
 
 /// A picture: a diagonal blend between two colors.
 fn picture(width: u32, height: u32, seed: u32) -> Pixmap {
@@ -101,18 +95,10 @@ fn app() -> App<State> {
     app
 }
 
-/// Click the `index`th card of the grid showing.
-fn click_card(app: &mut App<State>, index: usize) -> bool {
+/// Click the card of the video named `name` in the grid showing.
+fn click_card(app: &mut App<State>, name: &str) -> bool {
     app.render_once();
-    let tree = app.accessibility_tree().expect("a tree");
-    let nodes = tree.descendants();
-    let list = nodes
-        .iter()
-        .find(|n| n.role == Role::List)
-        .expect("a grid of videos");
-    let at = card_center(tree.bounds.size.width, index);
-    let origin = list.bounds.origin;
-    app.click_at(Point::new(origin.x + at.x, origin.y + at.y))
+    app.click(Role::Button, name)
 }
 
 /// Click the `nth` text field of the window (they are named by what they
@@ -153,15 +139,16 @@ fn the_home_feed_lists_videos_and_a_card_opens_its_page() {
     // Nowhere to go back to from home.
     assert!(!app.state().can_go_back());
 
-    // The second card is the second video.
-    assert!(click_card(&mut app, 1));
+    assert!(click_card(&mut app, &name));
     let PageKind::Media(page) = top(&app) else {
         panic!("the card didn't open its page: {:?}", top(&app));
     };
     assert_eq!(page.key, "key2");
     shot(&mut app, "media");
     assert!(app.find_text(&name).is_some());
-    assert!(app.find(Role::Button, "Watch on ff.st").is_some());
+    // Nothing plays without the platform: the stage offers to.
+    assert!(app.find(Role::Button, "Play").is_some());
+    assert!(app.find(Role::Button, "Open on ff.st").is_some());
     assert!(app.find(Role::Button, "Follow").is_some());
 
     assert!(app.click(Role::Button, "Back"));
@@ -251,8 +238,7 @@ fn searching_from_the_bar_opens_the_results() {
     app.state_mut().videos_loaded(id, 0, videos(4..7, 1));
     shot(&mut app, "search");
     assert!(app.find_text("Results for “harbour”").is_some());
-    // The results' second card is the second of them.
-    assert!(click_card(&mut app, 1));
+    assert!(click_card(&mut app, &media(5).name));
     let PageKind::Media(page) = top(&app) else {
         panic!("the result didn't open: {:?}", top(&app));
     };
@@ -278,7 +264,7 @@ fn a_channel_page_has_its_videos_and_its_playlists() {
     shot(&mut app, "channel");
     assert!(app.find_text("Sample Channel").is_some());
     assert!(app.find_text("@sample · 1.2K followers").is_some());
-    assert!(click_card(&mut app, 3));
+    assert!(click_card(&mut app, &media(4).name));
     let PageKind::Media(page) = top(&app) else {
         panic!("the channel's video didn't open: {:?}", top(&app));
     };
@@ -353,8 +339,7 @@ fn a_narrow_window_takes_fewer_columns() {
     .logical_size(Size::new(640.0, 700.0));
     app.render_once();
     shot(&mut app, "narrow");
-    // Two columns fit: the third video starts the second row.
-    assert!(click_card(&mut app, 2));
+    assert!(click_card(&mut app, &media(3).name));
     let PageKind::Media(page) = top(&app) else {
         panic!("the card didn't open: {:?}", top(&app));
     };
@@ -403,6 +388,10 @@ fn the_menu_bar_carries_the_shortcuts() {
     app.press_key_code(KeyCode::ArrowLeft, Modifiers::ALT);
     assert_eq!(app.state().pages.len(), 1);
 
+    // F11 is the View menu's: the whole screen (asked of the window,
+    // which there isn't one of here).
+    assert!(app.press_key_code(KeyCode::F11, Modifiers::default()));
+
     // F5 starts the page showing over.
     assert!(app.press_key_code(KeyCode::F5, Modifiers::default()));
     let PageKind::Feed(page) = top(&app) else {
@@ -411,9 +400,51 @@ fn the_menu_bar_carries_the_shortcuts() {
     assert!(page.videos.items.is_empty() && page.videos.loading);
 }
 
+#[test]
+fn the_stage_says_why_a_video_doesnt_play_and_offers_the_way_out() {
+    fn set(app: &mut App<State>, playback: Playback) {
+        if let Some(PageKind::Media(page)) = app.state_mut().pages.last_mut().map(|p| &mut p.kind) {
+            page.playback = playback;
+        }
+    }
+    let mut app = app();
+    app.state_mut().open_media(media(1));
+
+    // Waiting for the stream: nothing to press.
+    set(&mut app, Playback::Starting);
+    shot(&mut app, "stage-starting");
+    assert!(app.find(Role::Button, "Play").is_none());
+    assert!(app.find(Role::Button, "Try again").is_none());
+
+    set(
+        &mut app,
+        Playback::Failed {
+            message: "Couldn't reach ff.st: timed out".into(),
+            adults_only: false,
+        },
+    );
+    shot(&mut app, "stage-failed");
+    assert!(app.find_text("Couldn't reach ff.st: timed out").is_some());
+    assert!(app.find(Role::Button, "Try again").is_some());
+
+    // The platform wants to hear the viewer is an adult first.
+    set(
+        &mut app,
+        Playback::Failed {
+            message: "This video is for adults.".into(),
+            adults_only: true,
+        },
+    );
+    shot(&mut app, "stage-adults");
+    assert!(app.find_text("This video is for adults.").is_some());
+    assert!(app.find(Role::Button, "I'm 18 or older: play").is_some());
+    assert!(app.find(Role::Button, "Try again").is_none());
+}
+
 /// The app against the real platform, off-screen: the home feed and its
-/// pictures arrive through the worker threads, a card opens its page, and
-/// the page's own requests come back. `cargo test live -- --ignored`.
+/// pictures arrive through the worker threads, a card opens its page, the
+/// page's own requests come back, and its video plays (silenced; the
+/// platform counts a view). `cargo test live -- --ignored`.
 #[test]
 #[ignore = "talks to ff.st"]
 fn live_the_home_feed_and_a_media_page_load() {
@@ -450,7 +481,8 @@ fn live_the_home_feed_and_a_media_page_load() {
     });
     shot(&mut app, "live-home");
 
-    assert!(click_card(&mut app, 0));
+    app.state_mut().muted = true;
+    assert!(click_card(&mut app, &first.name));
     wait_for(&mut app, "the media and its comments", |app| {
         match top(app) {
             PageKind::Media(page) => {
@@ -467,7 +499,24 @@ fn live_the_home_feed_and_a_media_page_load() {
     assert_eq!(media.key, first.key);
     let poster = media.poster.clone().unwrap();
     wait_for(&mut app, "the poster", |_| images.get(&poster).is_some());
+
+    // Its video plays, and the controls are its.
+    let video = |app: &App<State>| match top(app) {
+        PageKind::Media(page) => page.player().map(|p| p.video.clone()),
+        _ => None,
+    };
+    wait_for(&mut app, "the video to play", |app| {
+        video(app).is_some_and(|v| v.position() >= Duration::from_secs(1))
+    });
     shot(&mut app, "live-media");
+    let playing = video(&app).unwrap();
+    assert!(playing.is_muted());
+    assert!(app.click(Role::Button, "Pause"));
+    assert!(!playing.is_playing());
+    app.render_once();
+    assert!(app.find(Role::Button, "Play").is_some());
+    assert!(app.find(Role::Slider, "Position").is_some());
+    drop(playing);
 
     // Its channel, from the page.
     let channel = media.channel.clone().expect("its channel");

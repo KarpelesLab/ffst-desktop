@@ -4,7 +4,9 @@ mod api;
 mod app;
 mod auth;
 mod format;
+mod hls;
 mod images;
+mod player;
 mod route;
 mod view;
 
@@ -35,6 +37,7 @@ fn build(state: State) -> App<State> {
         )
         .theme(Theme::dark())
         .menu(menu)
+        .on_window_change(|s: &mut State, _, window| s.fullscreen = window.fullscreen)
         .logical_size(Size::new(1280.0, 800.0))
         .min_size(Size::new(640.0, 420.0))
 }
@@ -59,7 +62,15 @@ fn menu(state: &State) -> MenuBar<State> {
             .item(MenuItem::new("Sign &out", State::sign_out)),
         false => Menu::new("&Account").item(MenuItem::new("Sign &in", State::sign_in)),
     };
-    MenuBar::new().menu(go).menu(account)
+    let screen = if state.fullscreen {
+        "Leave &Full Screen"
+    } else {
+        "&Full Screen"
+    };
+    let view = Menu::new("&View").item(
+        MenuItem::new(screen, State::toggle_fullscreen).shortcut(Shortcut::key(KeyCode::F11)),
+    );
+    MenuBar::new().menu(go).menu(view).menu(account)
 }
 
 fn main() {

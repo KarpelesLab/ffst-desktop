@@ -75,18 +75,6 @@ impl Layout {
     }
 }
 
-/// Where the middle of the `index`th card's picture is, from the grid's top
-/// left corner, in a window `window` wide.
-#[cfg(test)]
-pub fn card_center(window: f64, index: usize) -> Point {
-    let layout = Layout::for_width(window);
-    let (column, row) = (index % layout.columns, index / layout.columns);
-    Point::new(
-        PAD + column as f64 * (layout.card_width + GAP) + layout.card_width / 2.0,
-        row as f64 * layout.row_height + layout.picture_height / 2.0,
-    )
-}
-
 /// A page's videos. `with_channel` names each video's channel on its card
 /// (a channel's own page doesn't).
 pub fn grid(

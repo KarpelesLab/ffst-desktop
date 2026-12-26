@@ -3,9 +3,12 @@
 
 mod channel;
 mod media;
+mod stage;
 #[cfg(test)]
 mod tests;
 mod videos;
+
+pub use stage::Icons;
 
 use stipple::prelude::*;
 
@@ -20,6 +23,13 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> Element {
     state.images.begin_build();
     cx.set_window_title(state.title());
     let page = state.top();
+    // The whole screen is the video's when it is asked for.
+    if let PageKind::Media(p) = &page.kind
+        && p.player().is_some()
+        && state.fullscreen
+    {
+        return stage::stage(state, cx, page.id, p, p.media.ready(), None);
+    }
     let body = match &page.kind {
         PageKind::Feed(p) => videos::feed(state, cx, page.id, p),
         PageKind::Channel(p) => channel::view(state, cx, page.id, p),

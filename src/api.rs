@@ -37,6 +37,8 @@ pub struct Error {
     pub message: String,
     /// The platform wasn't reached at all (as opposed to it saying no).
     pub network: bool,
+    /// The platform's name for what went wrong, when it gave one.
+    pub token: Option<String>,
 }
 
 impl Error {
@@ -44,7 +46,13 @@ impl Error {
         Error {
             message: message.into(),
             network: false,
+            token: None,
         }
+    }
+
+    /// The platform wants the viewer to say they are an adult first.
+    pub fn adults_only(&self) -> bool {
+        self.token.as_deref() == Some("error_adult_contents_restricted")
     }
 }
 
@@ -57,8 +65,14 @@ impl std::fmt::Display for Error {
 impl From<RestError> for Error {
     fn from(e: RestError) -> Self {
         let network = matches!(e, RestError::Transport(_) | RestError::Io(_));
+        let mut token = None;
         let message = match e {
-            RestError::Api { message, .. } => message,
+            RestError::Api {
+                message, response, ..
+            } => {
+                token = response.token;
+                message
+            }
             RestError::LoginRequired | RestError::NoRefreshToken => {
                 "Please sign in to do this.".into()
             }
@@ -66,7 +80,11 @@ impl From<RestError> for Error {
             RestError::Http { status, .. } => format!("{HOST} answered with HTTP {status}."),
             other => other.to_string(),
         };
-        Error { message, network }
+        Error {
+            message,
+            network,
+            token,
+        }
     }
 }
 
@@ -157,6 +175,20 @@ pub struct Media {
     pub comments_key: String,
     pub short_link: Option<String>,
     pub channel: Option<Channel>,
+    /// The picture's size, where the platform knows it.
+    pub width: u32,
+    pub height: u32,
+}
+
+/// What the platform hands over to play a media.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Watch {
+    /// The stream: an HLS multivariant playlist.
+    pub stream: String,
+    /// What the viewing is reported under ([`Api::watched`]).
+    pub session: Option<String>,
+    /// Where the viewer left off, in seconds.
+    pub position: f64,
 }
 
 impl Media {
@@ -330,6 +362,38 @@ impl Api {
         Ok(media(r.data.as_ref().unwrap_or(&Value::Null)))
     }
 
+    /// Start watching a media: the platform counts the view and says where
+    /// its stream is. `adult` says the viewer confirmed they are one, which
+    /// the platform asks for before some media ([`Error::adults_only`]).
+    pub fn watch(&self, channel: &str, key: &str, adult: bool) -> Result<Watch> {
+        let mut params = json!({ "image_variation": THUMBNAIL });
+        if adult {
+            params["over18"] = json!(true);
+        }
+        let r = self.post(&format!("Channel/{channel}/Media/{key}:watch"), params)?;
+        r.data
+            .as_ref()
+            .and_then(watch)
+            .ok_or_else(|| Error::new("This video can't be played yet."))
+    }
+
+    /// Say how far a viewing ([`Watch::session`]) has got, and how many
+    /// seconds of it were spent playing.
+    pub fn watched(
+        &self,
+        channel: &str,
+        key: &str,
+        session: &str,
+        position: f64,
+        seconds: u64,
+    ) -> Result<()> {
+        self.post(
+            &format!("Channel/{channel}/Media/{key}:updatePosition"),
+            json!({ "Media_WatchSession__": session, "position": position, "watchTime": seconds }),
+        )?;
+        Ok(())
+    }
+
     /// The comments on a media, by its [`Media::comments_key`].
     pub fn comments(&self, key: &str) -> Result<Vec<Comment>> {
         let r = self.get("Social/Comment", json!({ "key": key }))?;
@@ -474,7 +538,24 @@ fn media(v: &Value) -> Media {
         comments_key: text(&v["Comments"], "Key"),
         short_link: optional(v, "ShortLink"),
         channel: v["Channel"].is_object().then(|| channel(&v["Channel"])),
+        width: count(&v["Width"]) as u32,
+        height: count(&v["Height"]) as u32,
     }
+}
+
+fn watch(v: &Value) -> Option<Watch> {
+    let urls = v["Urls"].as_object()?;
+    // The media as it was uploaded, before any other version of it.
+    let stream = urls
+        .get("original")
+        .into_iter()
+        .chain(urls.values())
+        .find_map(|u| u.as_str().filter(|u| !u.is_empty()))?;
+    Some(Watch {
+        stream: stream.to_owned(),
+        session: optional(v, "Media_WatchSession__"),
+        position: number(&v["Position"]),
+    })
 }
 
 fn playlist(v: &Value) -> Playlist {

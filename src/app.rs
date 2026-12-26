@@ -7,7 +7,7 @@
 //! get its answer.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use klbfw::Token;
 use stipple::prelude::*;
@@ -15,10 +15,13 @@ use stipple::prelude::*;
 use crate::api::{self, Api, Channel, Comment, Feed, Media, Playlist, Sort, User};
 use crate::auth::{self, Kept, Pending};
 use crate::images::Images;
+use crate::player::{self, Player, Quality};
 use crate::route::{self, Route};
 
 /// The search field's key, to give it the keyboard by.
 pub const SEARCH_FIELD: &str = "search";
+/// The video's picture's: it takes the player's keys.
+pub const VIDEO: &str = "video";
 
 /// Something fetched from the platform.
 #[derive(Debug, Clone, PartialEq)]
@@ -132,6 +135,55 @@ pub struct MediaPage {
     pub comments: Loadable<Vec<Comment>>,
     pub draft: TextInput,
     pub posting: bool,
+    pub playback: Playback,
+    /// Where a drag along the seek bar stands, as a fraction of the video,
+    /// until it settles and the video is taken there.
+    pub scrub: Option<f64>,
+    /// Counts the drag's moves, to tell the last from those before it.
+    scrubs: u64,
+    /// The quality menu: "Auto", then the player's renditions.
+    pub quality: Select,
+}
+
+impl MediaPage {
+    fn new(channel: String, key: String, media: Loadable<Media>) -> Self {
+        MediaPage {
+            channel,
+            key,
+            media,
+            comments: Loadable::Loading,
+            draft: TextInput::new(),
+            posting: false,
+            playback: Playback::Idle,
+            scrub: None,
+            scrubs: 0,
+            quality: Select::new(Some(0)),
+        }
+    }
+
+    /// The video, once there is one.
+    pub fn player(&self) -> Option<&Player> {
+        match &self.playback {
+            Playback::Playing(player) => Some(player),
+            _ => None,
+        }
+    }
+}
+
+/// Where a media page's video stands.
+#[derive(Debug)]
+pub enum Playback {
+    /// Not asked for.
+    Idle,
+    /// The platform is being asked for the stream, or the stream is being
+    /// read.
+    Starting,
+    Playing(Player),
+    Failed {
+        message: String,
+        /// The platform wants the viewer to say they are an adult first.
+        adults_only: bool,
+    },
 }
 
 #[derive(Debug)]
@@ -216,10 +268,25 @@ pub struct State {
     pub toasts: Toasts,
     /// The site's mark, for the bar.
     pub logo: Arc<Svg>,
+    /// The pictures on a video's controls.
+    pub icons: crate::view::Icons,
+    /// How loud videos play, from 0 to 1, and whether they are silenced:
+    /// kept from one video to the next.
+    pub volume: f64,
+    pub muted: bool,
+    /// The connection's speed as the last video measured it, in bits a
+    /// second (0: not yet), which the next one starts from.
+    speed: Arc<AtomicU64>,
+    /// How high the box a video shows in was last drawn, in pixels: what
+    /// the next one's first rendition is chosen for.
+    pub stage_pixels: Arc<AtomicU32>,
+    /// The window takes the whole screen, as the window system last said.
+    pub fullscreen: bool,
     /// What [`State::video_list`] and [`State::comment_draft`] hand out
     /// when the page showing has no list or no comment field.
     spare_list: ListState,
     spare_input: TextInput,
+    spare_select: Select,
     next_id: u64,
 }
 
@@ -237,8 +304,15 @@ impl State {
             logo: Arc::new(
                 Svg::parse(include_bytes!("../assets/logo.svg")).expect("the logo is an SVG"),
             ),
+            icons: crate::view::Icons::new(),
+            volume: 1.0,
+            muted: false,
+            speed: Arc::new(AtomicU64::new(0)),
+            stage_pixels: Arc::new(AtomicU32::new(540)),
+            fullscreen: false,
             spare_list: ListState::new(SelectionMode::None),
             spare_input: TextInput::new(),
+            spare_select: Select::new(None),
             next_id: 1,
         };
         state.push(PageKind::Feed(FeedPage {
@@ -310,6 +384,12 @@ impl State {
     }
 
     fn push(&mut self, kind: PageKind) -> u64 {
+        // A video doesn't play on under another page.
+        if let Some(PageKind::Media(p)) = self.pages.last().map(|p| &p.kind)
+            && let Some(player) = p.player()
+        {
+            player.video.pause();
+        }
         let id = self.next_id;
         self.next_id += 1;
         self.pages.push(Page { id, kind });
@@ -378,35 +458,32 @@ impl State {
         self.load_videos(id);
     }
 
-    /// Open a media's page from its card.
+    /// Open a media's page from its card, and play it.
     pub fn open_media(&mut self, media: Media) {
         let channel = match &media.channel {
             Some(c) if !c.key.is_empty() => c.key.clone(),
             _ => media.channel_id.clone(),
         };
-        let id = self.push(PageKind::Media(MediaPage {
+        let key = media.key.clone();
+        let id = self.push(PageKind::Media(MediaPage::new(
             channel,
-            key: media.key.clone(),
-            media: Loadable::Ready(media),
-            comments: Loadable::Loading,
-            draft: TextInput::new(),
-            posting: false,
-        }));
+            key,
+            Loadable::Ready(media),
+        )));
         self.load_media(id);
+        self.play(id, false);
     }
 
     /// Open a media's page knowing only where it is: its channel's key and
     /// its own.
     pub fn open_media_at(&mut self, channel: impl Into<String>, key: impl Into<String>) {
-        let id = self.push(PageKind::Media(MediaPage {
-            channel: channel.into(),
-            key: key.into(),
-            media: Loadable::Loading,
-            comments: Loadable::Loading,
-            draft: TextInput::new(),
-            posting: false,
-        }));
+        let id = self.push(PageKind::Media(MediaPage::new(
+            channel.into(),
+            key.into(),
+            Loadable::Loading,
+        )));
         self.load_media(id);
+        self.play(id, false);
     }
 
     pub fn open_channel(&mut self, key: impl Into<String>) {
@@ -920,6 +997,219 @@ impl State {
                 }
             },
         );
+    }
+
+    // ---- Playing -------------------------------------------------------
+
+    fn media_page(&mut self, page_id: u64) -> Option<&mut MediaPage> {
+        match self.page_mut(page_id).map(|p| &mut p.kind) {
+            Some(PageKind::Media(p)) => Some(p),
+            _ => None,
+        }
+    }
+
+    /// Play the media of page `page_id`: ask the platform for its stream
+    /// (which counts the view), read it, and start. Asked again (after an
+    /// error), it goes on from where the video was. `adult` says the
+    /// viewer confirmed being one.
+    pub fn play(&mut self, page_id: u64, adult: bool) {
+        let Some(handle) = self.handle.clone() else {
+            return;
+        };
+        let options = (
+            self.volume as f32,
+            self.muted,
+            self.speed.clone(),
+            self.stage_pixels.load(Ordering::Relaxed),
+        );
+        let Some(p) = self.media_page(page_id) else {
+            return;
+        };
+        let (resume, quality) = match p.player() {
+            Some(player) => (Some(player.video.position()), player.quality()),
+            None => (None, Quality::Auto),
+        };
+        // (The last player closes here.)
+        p.playback = Playback::Starting;
+        let (channel, key) = (p.channel.clone(), p.key.clone());
+        let (volume, muted, speed, box_height) = options;
+        self.run(
+            move |api| {
+                let watch = api.watch(&channel, &key, adult)?;
+                let start = resume.unwrap_or(Duration::from_secs_f64(watch.position.max(0.0)));
+                let report = {
+                    let api = api.clone();
+                    move |at: Duration, seconds: u64| {
+                        let Some(session) = watch.session.clone() else {
+                            return;
+                        };
+                        let (api, channel, key) = (api.clone(), channel.clone(), key.clone());
+                        // Told on the side: nothing waits for the answer.
+                        std::thread::spawn(move || {
+                            let _ =
+                                api.watched(&channel, &key, &session, at.as_secs_f64(), seconds);
+                        });
+                    }
+                };
+                let options = player::Options {
+                    quality,
+                    box_height,
+                    volume,
+                    muted,
+                    speed,
+                    notify: Box::new(move || handle.update(|_| {})),
+                    report: Box::new(report),
+                };
+                Player::open(&watch.stream, start, options).map_err(api::Error::new)
+            },
+            move |s, result| s.playback_ready(page_id, result),
+        );
+    }
+
+    fn playback_ready(&mut self, page_id: u64, result: api::Result<Player>) {
+        let showing = self.top().id == page_id;
+        // (A page closed meanwhile: the player closes with `result`.)
+        let Some(p) = self.media_page(page_id) else {
+            return;
+        };
+        p.playback = match result {
+            Ok(player) => {
+                if showing {
+                    player.video.play();
+                }
+                p.quality.set_selected(Some(match player.quality() {
+                    Quality::Auto => 0,
+                    Quality::Fixed(i) => i + 1,
+                }));
+                Playback::Playing(player)
+            }
+            Err(e) => Playback::Failed {
+                adults_only: e.adults_only(),
+                message: e.message,
+            },
+        };
+    }
+
+    /// Play or pause; at the end, play again from the start.
+    pub fn toggle_play(&mut self, page_id: u64) {
+        let Some(player) = self.media_page(page_id).and_then(|p| p.player()) else {
+            return;
+        };
+        if player.video.is_playing() {
+            player.video.pause();
+        } else {
+            player.video.play();
+        }
+    }
+
+    /// The seek bar was pressed or dragged to `fraction` of the video. The
+    /// video goes there once the drag has stood still a moment: every move
+    /// of a drag would otherwise fetch a segment nobody stays to watch.
+    pub fn scrub(&mut self, page_id: u64, fraction: f64) {
+        let handle = self.handle.clone();
+        let Some(p) = self.media_page(page_id) else {
+            return;
+        };
+        p.scrub = Some(fraction.clamp(0.0, 1.0));
+        p.scrubs += 1;
+        let count = p.scrubs;
+        match handle {
+            Some(handle) => {
+                handle.after(Duration::from_millis(150), move |s: &mut State| {
+                    s.scrub_settled(page_id, count);
+                });
+            }
+            None => self.scrub_settled(page_id, count),
+        }
+    }
+
+    fn scrub_settled(&mut self, page_id: u64, count: u64) {
+        let Some(p) = self.media_page(page_id) else {
+            return;
+        };
+        if p.scrubs != count {
+            return;
+        }
+        let Some(fraction) = p.scrub.take() else {
+            return;
+        };
+        if let Some(player) = p.player()
+            && let Some(length) = player.video.duration()
+        {
+            player.video.seek(length.mul_f64(fraction));
+        }
+    }
+
+    /// Move `seconds` on (or back) in the video.
+    pub fn seek_by(&mut self, page_id: u64, seconds: f64) {
+        let Some(player) = self.media_page(page_id).and_then(|p| p.player()) else {
+            return;
+        };
+        let length = player.video.duration().unwrap_or(Duration::MAX);
+        let at = (player.video.position().as_secs_f64() + seconds).max(0.0);
+        player.video.seek(Duration::from_secs_f64(at).min(length));
+    }
+
+    /// Every video open plays at the volume and silence the state says.
+    fn apply_sound(&self) {
+        for page in &self.pages {
+            if let PageKind::Media(p) = &page.kind
+                && let Some(player) = p.player()
+            {
+                player.video.set_volume(self.volume as f32);
+                player.video.set_muted(self.muted);
+            }
+        }
+    }
+
+    pub fn set_volume(&mut self, volume: f64) {
+        self.volume = volume.clamp(0.0, 1.0);
+        self.muted = self.volume == 0.0;
+        self.apply_sound();
+    }
+
+    pub fn toggle_mute(&mut self) {
+        self.muted = !self.muted;
+        // Unmuting at no volume would change nothing to the ear.
+        if !self.muted && self.volume == 0.0 {
+            self.volume = 0.5;
+        }
+        self.apply_sound();
+    }
+
+    /// Give the window the whole screen, or take it back. In it a video
+    /// playing is all the window shows, and has the keyboard.
+    pub fn set_fullscreen(&mut self, fullscreen: bool) {
+        if let Some(handle) = &self.handle {
+            handle.window(WindowRequest::Fullscreen(fullscreen));
+            handle.focus(WindowId::PRIMARY, VIDEO);
+        }
+    }
+
+    pub fn toggle_fullscreen(&mut self) {
+        self.set_fullscreen(!self.fullscreen);
+    }
+
+    /// The quality menu of page `page_id` chose: play that rendition.
+    pub fn quality_chosen(&mut self, page_id: u64) {
+        let Some(p) = self.media_page(page_id) else {
+            return;
+        };
+        let quality = match p.quality.selected() {
+            Some(0) | None => Quality::Auto,
+            Some(i) => Quality::Fixed(i - 1),
+        };
+        if let Some(player) = p.player() {
+            player.set_quality(quality);
+        }
+    }
+
+    /// The quality menu of the media page showing, for its widget.
+    pub fn quality_menu(&mut self) -> &mut Select {
+        match self.pages.last_mut().map(|p| &mut p.kind) {
+            Some(PageKind::Media(p)) => &mut p.quality,
+            _ => &mut self.spare_select,
+        }
     }
 
     /// Open an address in the user's browser.

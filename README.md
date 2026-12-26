@@ -1,16 +1,18 @@
 # ffst-desktop
 
-[FF.ST](https://ff.st) for the desktop: a native app to browse, search and
-follow what's on the site. Written in Rust on
+[FF.ST](https://ff.st) for the desktop: a native app to browse, search,
+watch and follow what's on the site. Written in Rust on
 [Stipple](https://github.com/KarpelesLab/stipple) (the window and everything
-in it), [klbfw](https://github.com/KarpelesLab/klbfw-rs) (the platform's REST
-API) and [rsurl](https://github.com/KarpelesLab/rsurl) (HTTP).
+in it, the video player included, which decodes with
+[OxideAV](https://github.com/OxideAV) where the GPU doesn't),
+[klbfw](https://github.com/KarpelesLab/klbfw-rs) (the platform's REST API)
+and [rsurl](https://github.com/KarpelesLab/rsurl) (HTTP).
 
 ## What it does
 
 - The home feed, by date, likes or views, loading more as you scroll.
 - Search.
-- A video's page: what it is, its channel, its comments.
+- A video's page: the video playing, what it is, its channel, its comments.
 - A channel's page: its videos and its playlists.
 - Signed in: like videos, follow channels, comment, and the list of channels
   you follow. Your content preferences on the site apply to the feeds.
@@ -20,33 +22,36 @@ and carries on once you approved it there. The token is kept in the OS's
 secure store (the keyring on Linux, Credential Manager on Windows, the
 keychain on macOS); with none, you stay signed in until you quit.
 
-### Not yet
+### Playing
 
-Playing videos in the app. A video's page has a button that opens it on
-ff.st instead. The streams are HLS with fragmented MP4 segments (H.264, HEVC
-and AV1 video, AAC audio), and playing them needs these, tracked in
-[stipple#120](https://github.com/KarpelesLab/stipple/issues/120):
+A video starts when its page opens, where you left it if you are signed in,
+and the platform hears how far you got, as it does from the site.
 
-- [stipple#116](https://github.com/KarpelesLab/stipple/issues/116): play a
-  stream, not only a whole file
-- [stipple#117](https://github.com/KarpelesLab/stipple/issues/117): software
-  decoding of H.264, HEVC and AV1
-- [stipple#118](https://github.com/KarpelesLab/stipple/issues/118): AAC sound
-- [stipple#115](https://github.com/KarpelesLab/stipple/issues/115): play
-  audio the app decodes itself
-- [oxideav-workspace#11](https://github.com/OxideAV/oxideav-workspace/issues/11):
-  reading an HLS playlist
-- [oxideav-mp4#23](https://github.com/OxideAV/oxideav-mp4/issues/23):
-  reading movie fragments as they arrive
+The streams are HLS: a ladder of renditions (H.264 from 160p to 720p, HEVC
+and AV1 at 1080p) in fragmented MP4 segments, with AAC sound apart. The app
+reads the playlists and fetches the segments (`src/hls.rs`,
+`src/player.rs`); Stipple's `Video` decodes and shows what it is fed, on
+the GPU where there is a decoder for the codec (VA-API on Linux), else in
+software.
 
-Smaller ones that show in the window as it is:
-[stipple#121](https://github.com/KarpelesLab/stipple/issues/121) (the cards
-of a grid are missing from the accessibility tree),
-[stipple#122](https://github.com/KarpelesLab/stipple/issues/122) (pictures
-can't have rounded corners) and
-[stipple#123](https://github.com/KarpelesLab/stipple/issues/123) (the
-toolkit's own hover highlight strays after a wheel scroll, so cards and
-names dim under the pointer instead).
+- **Quality** is "Auto" unless you pick one: the smallest rendition that
+  fills the picture's box, within what the connection carried for the last
+  segments. A choice applies from the next segment on.
+- **Keys**, with the picture focused (click it): Space or K plays and
+  pauses, Left and Right move 5 seconds, Up and Down change the volume, M
+  silences, F and Escape are for the whole screen.
+
+Not played: live streams, MPEG-TS segments, byte-range playlists and
+encrypted streams (the page says which, and "Open on ff.st" is beside it).
+Subtitles, other audio languages, chapters and the seek bar's preview
+pictures aren't there yet.
+
+### Known
+
+- In full screen on Linux the menu bar stays above the picture
+  ([stipple#127](https://github.com/KarpelesLab/stipple/issues/127)).
+- The playlists are read by the app until OxideAV does
+  ([oxideav-workspace#11](https://github.com/OxideAV/oxideav-workspace/issues/11)).
 
 ## Build and run
 
@@ -56,6 +61,9 @@ Rust 1.95 or later.
 cargo run --release
 cargo run --release -- https://ff.st/@channel/media   # open on a page of the site
 ```
+
+Build it in release to watch on a machine without a hardware decoder: the
+software decoders are several times slower in a debug build.
 
 To package it for Linux (the binary, a `.desktop` file and the icons, under
 `/usr`, and a tarball of them), with Stipple's packaging tool
@@ -71,14 +79,20 @@ cargo stipple linux
 | Alt+Home | the home feed |
 | Ctrl+F (⌘F) | search |
 | F5 | reload the page showing |
+| F11 | the whole screen, and back |
 | Ctrl+Q (⌘Q) | quit |
 
 ## Tests
 
 ```sh
 cargo test                      # no network: the logic, and the window driven off-screen
-cargo test live -- --ignored    # read-only calls to ff.st, as nobody
+cargo test live -- --ignored    # against ff.st, as nobody: reads, and one video played
 ```
+
+The live tests play the first video of the home feed for a few seconds,
+silenced, which the platform counts as a view. `FFST_STREAM=<address of a
+stream>` makes the player's own test play that one instead, without asking
+the platform; `STIPPLE_AUDIO=null` keeps them off the sound card.
 
 `FFST_SHOTS=dir cargo test` also saves the frames the off-screen tests
 render, as PNGs.
@@ -90,6 +104,8 @@ render, as PNGs.
 | `src/api.rs` | the REST calls and the objects they return |
 | `src/auth.rs` | signing in, and keeping the token |
 | `src/images.rs` | pictures from the network: fetched and decoded on worker threads, cached |
+| `src/hls.rs` | reading HLS playlists |
+| `src/player.rs` | a stream playing: choosing the rendition, fetching and feeding segments |
 | `src/app.rs` | the state: the pages open, what each has loaded, who is signed in |
 | `src/route.rs` | addresses on the site, and the pages they lead to |
 | `src/view/` | the window |
