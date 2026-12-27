@@ -518,6 +518,24 @@ fn live_the_home_feed_and_a_media_page_load() {
     app.render_once();
     assert!(app.find(Role::Button, "Play").is_some());
     assert!(app.find(Role::Slider, "Position").is_some());
+
+    // Its details, asked for from the picture's menu, and copied.
+    let id = app.state().top().id;
+    app.state_mut().toggle_stats(id);
+    app.render_once();
+    shot(&mut app, "live-stats");
+    let stats = app.state().stats(id);
+    let value = |name: &str| stats.iter().find(|(n, _)| *n == name).unwrap().1.clone();
+    assert!(!value("Decoder").is_empty());
+    assert!(
+        value("Rendition").contains("kb/s"),
+        "{}",
+        value("Rendition")
+    );
+    assert!(value("Position").ends_with(" s"));
+    app.state_mut().copy_stats(id);
+    assert!(stipple::core::clipboard_text().contains(&format!("Decoder: {}\n", value("Decoder"))));
+    app.state_mut().toggle_stats(id);
     drop(playing);
 
     // Its channel, from the page.

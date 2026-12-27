@@ -43,6 +43,10 @@ software.
   pauses, Left and Right move 5 seconds, Up and Down change the volume, M
   silences, C turns the subtitles off and on, F and Escape are for the
   whole screen.
+- **Stats for nerds**, from a right click on the picture: the rendition,
+  which decoder takes it (the GPU's or software), the sound, what is
+  fetched ahead and the connection's measured speed, with a button to copy
+  them.
 - **Subtitles** show where a video has them, unless you turned them off:
   ASS ones as they are typeset, in the fonts that come with the video,
   and SRT ones. Picture subtitles (PGS, VobSub) aren't shown.

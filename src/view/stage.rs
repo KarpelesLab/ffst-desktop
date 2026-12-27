@@ -129,6 +129,9 @@ pub fn stage(
     if let Some(over) = over {
         layers.push(column(vec![over]).align(Align::Center, Align::Center));
     }
+    if page.stats && player.is_some() {
+        layers.push(stats(state, cx, page_id));
+    }
     let mut picture = match size {
         Some(_) => Element::layers(layers).height(picture_height),
         None => Element::layers(layers).grow(1.0),
@@ -138,6 +141,15 @@ pub fn stage(
             .key(VIDEO)
             .a11y_label("Video")
             .on_tap(cx, move |s: &mut State| s.toggle_play(page_id))
+            .context_menu(
+                cx,
+                Menu::new("").item(
+                    MenuItem::new("Stats for nerds", move |s: &mut State| {
+                        s.toggle_stats(page_id)
+                    })
+                    .checked(page.stats),
+                ),
+            )
             .on_key(cx, move |s: &mut State, key: &KeyInput| match key {
                 KeyInput::Text(t) if t == " " || t == "k" => s.toggle_play(page_id),
                 KeyInput::Text(t) if t == "m" => s.toggle_mute(),
@@ -162,6 +174,53 @@ pub fn stage(
             .height(size.height),
         None => column(vec![picture, bar]).grow(1.0),
     }
+}
+
+/// The playback's details, in a corner of the picture.
+fn stats(state: &State, cx: &mut Cx<State>, page_id: u64) -> Element {
+    let theme = *cx.theme();
+    let line = |name: &str, value: String| {
+        row(vec![
+            Element::text(
+                name,
+                theme.typography.caption,
+                Color::rgba(255, 255, 255, 170),
+            )
+            .width(104.0),
+            Element::text(value, theme.typography.caption, Color::WHITE),
+        ])
+        .gap(theme.spacing.sm)
+    };
+    let mut lines: Vec<Element> = state
+        .stats(page_id)
+        .into_iter()
+        .map(|(name, value)| line(name, value))
+        .collect();
+    lines.push(
+        row(vec![
+            Button::new("Copy")
+                .variant(Variant::Ghost)
+                .view(cx)
+                .a11y_label("Copy the stats")
+                .on_tap(cx, move |s: &mut State| s.copy_stats(page_id)),
+            Button::new("Close")
+                .variant(Variant::Ghost)
+                .view(cx)
+                .a11y_label("Close the stats")
+                .on_tap(cx, move |s: &mut State| s.toggle_stats(page_id)),
+        ])
+        .gap(theme.spacing.sm),
+    );
+    let panel = column(lines)
+        .gap(3.0)
+        .padding(Insets::uniform(theme.spacing.md))
+        .fill(Color::rgba(0, 0, 0, 190))
+        .radius(8.0)
+        // (A click on it isn't one on the picture.)
+        .on_tap(cx, |_: &mut State| {});
+    column(vec![panel])
+        .align(Align::Start, Align::Start)
+        .padding(Insets::uniform(theme.spacing.md))
 }
 
 /// What went wrong, and a button that may put it right.

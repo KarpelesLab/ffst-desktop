@@ -672,6 +672,18 @@ impl Player {
             .filter(|i| *i < self.shared.variants.len())
     }
 
+    /// The rendition of the last segment fetched, as its playlist
+    /// describes it.
+    pub fn rendition(&self) -> Option<&Variant> {
+        self.playing().map(|i| &self.shared.variants[i])
+    }
+
+    /// The connection's speed as the last segments measured it, in bits a
+    /// second (0: not yet).
+    pub fn speed(&self) -> u64 {
+        self.shared.speed.load(Ordering::Relaxed)
+    }
+
     /// Play another rendition, from the next segment on: what is already
     /// fetched ahead is fetched again in it.
     pub fn set_quality(&self, quality: Quality) {

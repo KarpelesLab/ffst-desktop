@@ -151,6 +151,8 @@ pub struct MediaPage {
     /// Counts the choices, so a track that arrives after another was
     /// chosen isn't shown.
     subtitle_choices: u64,
+    /// The playback's details show over the picture.
+    pub stats: bool,
 }
 
 impl MediaPage {
@@ -170,6 +172,7 @@ impl MediaPage {
             fonts: Vec::new(),
             subtitle: Select::new(Some(0)),
             subtitle_choices: 0,
+            stats: false,
         }
     }
 
@@ -1399,6 +1402,122 @@ impl State {
                 }
             },
         );
+    }
+
+    /// Show the playback's details over the picture of page `page_id`, or
+    /// put them away.
+    pub fn toggle_stats(&mut self, page_id: u64) {
+        if let Some(p) = self.media_page(page_id) {
+            p.stats = !p.stats;
+        }
+    }
+
+    /// The playback's details of page `page_id`: what plays, how it is
+    /// decoded and how it arrives, a name and a value a line.
+    pub fn stats(&self, page_id: u64) -> Vec<(&'static str, String)> {
+        let Some(PageKind::Media(p)) = self.pages.iter().find(|p| p.id == page_id).map(|p| &p.kind)
+        else {
+            return Vec::new();
+        };
+        let Some(player) = p.player() else {
+            return Vec::new();
+        };
+        let video = &player.video;
+        let seconds = |d: Duration| format!("{:.1} s", d.as_secs_f64());
+        let position = video.position();
+        let rendition = match player.rendition() {
+            Some(v) => format!(
+                "{}x{} {}, up to {} kb/s ({})",
+                v.width,
+                v.height,
+                v.codec.name(),
+                v.bandwidth / 1000,
+                match player.quality() {
+                    Quality::Auto => "chosen for you",
+                    Quality::Fixed(_) => "your choice",
+                }
+            ),
+            None => "none yet".into(),
+        };
+        let size = video.size();
+        let sound = match video.sound() {
+            stipple::video::VideoSound::Plays { codec } => codec,
+            stipple::video::VideoSound::None => "none".into(),
+            stipple::video::VideoSound::Silent { reason } => format!("silent ({reason})"),
+            other => format!("{other:?}"),
+        };
+        let subtitles = match p.subtitle.selected() {
+            Some(i) if i > 0 => p.subtitles.get(i - 1).map(|t| {
+                let format = match t.format {
+                    api::SubtitleFormat::Ass => format!("ASS, {} fonts", p.fonts.len()),
+                    api::SubtitleFormat::Srt => "SRT".into(),
+                };
+                format!("{} ({format})", t.label())
+            }),
+            _ => None,
+        };
+        vec![
+            ("Video", format!("@{}/{}", p.channel, p.key)),
+            ("Status", format!("{:?}", video.status())),
+            (
+                "Position",
+                format!(
+                    "{} of {}",
+                    seconds(position),
+                    seconds(video.duration().unwrap_or_default())
+                ),
+            ),
+            (
+                "Fetched ahead",
+                seconds(video.buffered().saturating_sub(position)),
+            ),
+            ("Rendition", rendition),
+            ("Picture", format!("{}x{}", size.width, size.height)),
+            (
+                "Shown in",
+                format!(
+                    "a box {} pixels high",
+                    self.stage_pixels.load(Ordering::Relaxed)
+                ),
+            ),
+            ("Decoder", video.decoder().to_owned()),
+            ("Sound", sound),
+            (
+                "Volume",
+                match self.muted {
+                    true => "muted".into(),
+                    false => format!("{:.0}%", self.volume * 100.0),
+                },
+            ),
+            (
+                "Connection",
+                match player.speed() {
+                    0 => "not measured yet".into(),
+                    speed => format!("{:.1} Mb/s", speed as f64 / 1e6),
+                },
+            ),
+            ("Subtitles", subtitles.unwrap_or_else(|| "none".into())),
+            (
+                "App",
+                format!(
+                    "ffst-desktop {} on {}",
+                    env!("CARGO_PKG_VERSION"),
+                    std::env::consts::OS
+                ),
+            ),
+        ]
+    }
+
+    /// Put the playback's details of page `page_id` on the clipboard.
+    pub fn copy_stats(&mut self, page_id: u64) {
+        let text: String = self
+            .stats(page_id)
+            .iter()
+            .map(|(name, value)| format!("{name}: {value}\n"))
+            .collect();
+        use stipple::platform::clipboard::{ClipboardContent, ClipboardKind};
+        stipple::core::write_clipboard(ClipboardKind::Clipboard, ClipboardContent::from_text(text));
+        self.toast("Copied.", ToastKind::Info);
     }
 
     /// The subtitles menu of the media page showing, for its widget.
