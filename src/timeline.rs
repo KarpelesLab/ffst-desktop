@@ -6,7 +6,30 @@
 //! Chapters come in the video's order, each starting where it says and
 //! lasting until the next one starts.
 
+use stipple::prelude::{PhysicalSize, Pixmap};
+
 use crate::api::manage::{CHAPTER_TYPES, Chapter};
+
+/// The part of `sheet` that is `width` by `height` pixels from (`x`, `y`):
+/// one preview picture out of a media's sheet of them
+/// ([`Sprites::tile`](crate::api::Sprites::tile)). `None` when the sheet
+/// doesn't reach that far.
+///
+/// (Stipple shows a whole picture or none: it has nothing that shows a
+/// part of one.)
+pub fn crop(sheet: &Pixmap, x: u32, y: u32, width: u32, height: u32) -> Option<Pixmap> {
+    let size = sheet.size();
+    if width == 0 || height == 0 || x + width > size.width || y + height > size.height {
+        return None;
+    }
+    let (stride, row) = (sheet.stride(), width as usize * 4);
+    let mut data = Vec::with_capacity(row * height as usize);
+    for line in y..y + height {
+        let start = line as usize * stride + x as usize * 4;
+        data.extend_from_slice(&sheet.as_bytes()[start..start + row]);
+    }
+    Some(Pixmap::from_rgba8(PhysicalSize::new(width, height), data))
+}
 
 /// The chapter playing at `at` seconds: the last that starts at or before
 /// it. `None` before the first one starts.
@@ -159,6 +182,24 @@ mod tests {
             ("ending", 1300.0),
             ("next_ep_summary", 1390.0),
         ])
+    }
+
+    #[test]
+    fn a_picture_is_cut_out_of_the_sheet() {
+        // A sheet of 3 by 2 pictures, 2 by 2 pixels each, every pixel
+        // saying where it is.
+        let mut sheet = Pixmap::new(PhysicalSize::new(6, 4));
+        for (i, pixel) in sheet.as_bytes_mut().chunks_mut(4).enumerate() {
+            pixel.copy_from_slice(&[(i % 6) as u8, (i / 6) as u8, 0, 255]);
+        }
+        let tile = crop(&sheet, 4, 2, 2, 2).unwrap();
+        assert_eq!(tile.size(), PhysicalSize::new(2, 2));
+        assert_eq!(tile.pixel(0, 0), Some([4, 2, 0, 255]));
+        assert_eq!(tile.pixel(1, 1), Some([5, 3, 0, 255]));
+        // A sheet smaller than it was said to be.
+        assert!(crop(&sheet, 6, 0, 2, 2).is_none());
+        assert!(crop(&sheet, 4, 3, 2, 2).is_none());
+        assert!(crop(&sheet, 0, 0, 0, 2).is_none());
     }
 
     #[test]

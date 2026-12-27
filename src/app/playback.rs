@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 
 use stipple::prelude::*;
 
-use super::{PageKind, Playback, State, VIDEO};
+use super::{Hover, PageKind, Playback, State, VIDEO};
 use crate::api::{self, Media};
 use crate::player::{self, Player, Quality};
 use crate::timeline::{self, Skip};
@@ -19,6 +19,7 @@ pub(super) struct Opened {
     /// Which of the tracks the viewer's languages ask for.
     subtitle: Option<usize>,
     chapters: Vec<api::manage::Chapter>,
+    sprites: Option<api::Sprites>,
     /// The viewer's playback settings, when they had to be asked for.
     settings: Option<api::Settings>,
 }
@@ -115,6 +116,7 @@ impl State {
                 let watch = api.watch(&channel, &key, adult)?;
                 let files = (watch.subtitles.clone(), watch.fonts.clone());
                 let chapters = watch.chapters.clone();
+                let sprites = watch.sprites.clone();
                 // Nobody's languages are nobody's: the stream's own sound,
                 // and the first subtitles.
                 let languages = match api.signed_in() {
@@ -163,6 +165,7 @@ impl State {
                     fonts: files.1,
                     subtitle,
                     chapters,
+                    sprites,
                     settings,
                 })
             },
@@ -191,9 +194,12 @@ impl State {
                 fonts,
                 subtitle,
                 chapters,
+                sprites,
                 ..
             }) => {
                 p.chapters = chapters;
+                p.sprites = sprites;
+                p.preview.take();
                 p.skipped.clear();
                 if showing {
                     player.video.play();
@@ -248,6 +254,14 @@ impl State {
                 });
             }
             None => self.scrub_settled(page_id, count),
+        }
+    }
+
+    /// The pointer is over the seek bar of page `page_id`, at `hover`, or
+    /// left it.
+    pub fn hover(&mut self, page_id: u64, hover: Option<Hover>) {
+        if let Some(p) = self.media_page(page_id) {
+            p.hover = hover;
         }
     }
 

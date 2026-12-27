@@ -222,6 +222,40 @@ pub struct Watch {
     pub languages: Vec<ProfileLanguage>,
     /// The parts its publisher marked along it, in the video's order.
     pub chapters: Vec<manage::Chapter>,
+    /// Its sheet of preview pictures, for the seek bar.
+    pub sprites: Option<Sprites>,
+}
+
+/// The preview pictures of a media: one sheet, a picture of the video
+/// every `interval` seconds, laid in rows of `columns` from the top left.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sprites {
+    /// The sheet.
+    pub image: String,
+    /// The size of one picture on it, in pixels.
+    pub width: u32,
+    pub height: u32,
+    pub columns: u32,
+    pub rows: u32,
+    /// The seconds from one picture to the next.
+    pub interval: f64,
+}
+
+impl Sprites {
+    /// The picture of the moment `at` seconds in, as the site's player
+    /// finds it: where its top left corner is on the sheet. `None` past
+    /// the last picture the sheet has room for.
+    pub fn tile(&self, at: f64) -> Option<(u32, u32)> {
+        let index = (at.max(0.0) / self.interval).floor();
+        if index >= f64::from(self.columns) * f64::from(self.rows) {
+            return None;
+        }
+        let index = index as u32;
+        Some((
+            index % self.columns * self.width,
+            index / self.columns * self.height,
+        ))
+    }
 }
 
 /// A subtitle track of a media: a file beside its stream.
@@ -625,6 +659,39 @@ fn watch(v: &Value) -> Option<Watch> {
         fonts: files.filter_map(font).collect(),
         languages: preferences::profile_languages(Some(&v["Profile_Languages"])),
         chapters: chapters(&v["Chapters"]),
+        sprites: sprites(&v["Sprites"]),
+    })
+}
+
+/// A media's sheet of preview pictures: its address, and how it is laid
+/// out, which the platform says as a query string
+/// (`size=178x100&tile=10x5&interval=5`: each picture's size, how many
+/// across and down, the seconds between two). `None` when any of it is
+/// missing or makes no sheet.
+fn sprites(v: &Value) -> Option<Sprites> {
+    let params = v["Param"].as_str()?;
+    let param = |name: &str| {
+        params
+            .split('&')
+            .filter_map(|pair| pair.split_once('='))
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| value)
+    };
+    let pair = |name: &str| -> Option<(u32, u32)> {
+        let (a, b) = param(name)?.split_once('x')?;
+        Some((a.parse().ok()?, b.parse().ok()?))
+    };
+    let (width, height) = pair("size")?;
+    let (columns, rows) = pair("tile")?;
+    let interval: f64 = param("interval")?.parse().ok()?;
+    let sheet = width > 0 && height > 0 && columns > 0 && rows > 0 && interval > 0.0;
+    Some(Sprites {
+        image: optional(v, "Image").filter(|_| sheet)?,
+        width,
+        height,
+        columns,
+        rows,
+        interval,
     })
 }
 
@@ -768,6 +835,50 @@ mod tests {
         // As it comes for a video with none.
         let w = watch(&json!({"Urls": {"original": "https://x/m"}, "Chapters": []})).unwrap();
         assert!(w.chapters.is_empty());
+    }
+
+    /// The sheet as the platform describes it (a video of 228 seconds: 46
+    /// pictures in a sheet with room for 50).
+    #[test]
+    fn a_watch_answer_says_how_the_preview_pictures_are_laid_out() {
+        let answer = |sprites: Value| {
+            watch(&json!({"Urls": {"original": "https://x/m"}, "Sprites": sprites}))
+                .unwrap()
+                .sprites
+        };
+        let s = answer(json!({
+            "Param": "size=178x100&tile=10x5&interval=5",
+            "Image": "https://x/sprite.jpg",
+        }))
+        .unwrap();
+        assert_eq!(s.image, "https://x/sprite.jpg");
+        assert_eq!((s.width, s.height, s.columns, s.rows), (178, 100, 10, 5));
+        assert_eq!(s.interval, 5.0);
+        // One picture every five seconds, ten to a row.
+        assert_eq!(s.tile(0.0), Some((0, 0)));
+        assert_eq!(s.tile(4.9), Some((0, 0)));
+        assert_eq!(s.tile(5.0), Some((178, 0)));
+        assert_eq!(s.tile(49.9), Some((1602, 0)));
+        assert_eq!(s.tile(50.0), Some((0, 100)));
+        assert_eq!(s.tile(228.3), Some((890, 400)));
+        // Past what the sheet holds.
+        assert_eq!(s.tile(249.9), Some((1602, 400)));
+        assert_eq!(s.tile(250.0), None);
+
+        // No sheet, or one that isn't said whole.
+        assert_eq!(answer(Value::Null), None);
+        assert_eq!(
+            answer(json!({"Param": "size=178x100&tile=10x5&interval=5"})),
+            None
+        );
+        assert_eq!(
+            answer(json!({"Param": "size=178x100&interval=5", "Image": "https://x/s"})),
+            None
+        );
+        assert_eq!(
+            answer(json!({"Param": "size=178x100&tile=10x5&interval=0", "Image": "https://x/s"})),
+            None
+        );
     }
 
     #[test]

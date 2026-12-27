@@ -2122,3 +2122,60 @@ fn openings_are_skipped_without_asking_where_the_profile_says() {
     assert!(stays(&app, 61.0));
     assert!(app.find(Role::Button, "Skip Opening").is_some());
 }
+
+#[test]
+fn the_seek_bar_shows_the_moment_under_the_pointer() {
+    use stipple::platform::{ButtonState, Event, PointerButton};
+    let (mut app, _) = episode_app();
+    // A sheet of ten pictures across and thirty down, one every five
+    // seconds: the video's 1500 seconds.
+    let sprites = crate::api::Sprites {
+        image: "https://sample/sprite".into(),
+        width: 16,
+        height: 9,
+        columns: 10,
+        rows: 30,
+        interval: 5.0,
+    };
+    app.state()
+        .images
+        .insert(&sprites.image, picture(160, 270, 3));
+    if let Some(PageKind::Media(page)) = app.state_mut().pages.last_mut().map(|p| &mut p.kind) {
+        page.sprites = Some(sprites);
+    }
+    app.render_once();
+    assert!(media_page(&app).hover.is_none());
+
+    // A tenth of the way along: 2:30, in the content, the fourth picture
+    // of the fourth row.
+    let bar = app.find(Role::Slider, "Position").expect("the bar").bounds;
+    let at = Point::new(bar.min_x() + bar.width() * 0.1, bar.center().y);
+    app.pointer_event(Event::PointerMoved { position: at });
+    shot(&mut app, "stage-preview");
+    let hover = media_page(&app).hover.expect("the pointer is over the bar");
+    assert!((hover.fraction - 0.1).abs() < 0.001);
+    assert!(app.find_text("2:30").is_some());
+    assert!(app.find_text("The heist").is_some());
+    let cut = media_page(&app)
+        .preview
+        .borrow()
+        .as_ref()
+        .map(|(from, tile)| (*from, tile.size()));
+    assert_eq!(cut, Some(((0, 27), PhysicalSize::new(16, 9))));
+
+    // A press there is still the seek bar's.
+    for state in [ButtonState::Pressed, ButtonState::Released] {
+        app.pointer_event(Event::PointerButton {
+            button: PointerButton::Left,
+            state,
+            position: at,
+        });
+    }
+    assert_eq!(position(&app, 150.0), 150.0);
+
+    // The pointer gone, so is the preview.
+    app.pointer_event(Event::PointerLeft);
+    app.render_once();
+    assert!(media_page(&app).hover.is_none());
+    assert!(app.find_text("2:30").is_none());
+}

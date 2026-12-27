@@ -8,12 +8,13 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use stipple::core::{PointerEvent, PointerEventKind};
 use stipple::prelude::*;
 use stipple::video::{VideoStatus, video_view};
 
 use crate::api::Media;
 use crate::api::manage::Chapter;
-use crate::app::{MediaPage, Playback, State, VIDEO};
+use crate::app::{Hover, MediaPage, Playback, State, VIDEO};
 use crate::format;
 use crate::player::Player;
 use crate::timeline::{self, Skip};
@@ -102,6 +103,11 @@ pub fn stage(
     let over = match &page.playback {
         Playback::Playing(player) => {
             player.set_box_height(pixels);
+            // The preview pictures are fetched as the video starts, to be
+            // there when the pointer comes to the seek bar.
+            if let Some(sprites) = &page.sprites {
+                state.images.get(&sprites.image);
+            }
             picture.push(video_view(cx, &player.video));
             match (player.error(), player.video.status()) {
                 (Some(error), _) => Some(problem(cx, &error, "Try again", page_id, false)),
@@ -384,10 +390,72 @@ fn controls(
         &page.chapters,
         length.as_secs_f64(),
     );
+    if let Some(hover) = page.hover {
+        preview(state, cx, page, hover, length.as_secs_f64());
+    }
     column(vec![seek, buttons])
         .padding(Insets::symmetric(theme.spacing.sm, 0.0))
         .height(BAR)
         .fill(BAR_COLOR)
+}
+
+/// What the seek bar has under the pointer, shown over it: the moment's
+/// chapter, its picture where the media has a sheet of them, and its time.
+fn preview(state: &State, cx: &mut Cx<State>, page: &MediaPage, hover: Hover, length: f64) {
+    const WIDTH: f64 = 160.0;
+    const HEIGHT: f64 = 90.0;
+    const PAD: f64 = 4.0;
+    let theme = *cx.theme();
+    let at = hover.fraction * length;
+    let line = theme.typography.caption * 1.3;
+    let text = |text: String| {
+        row(vec![
+            Element::text(text, theme.typography.caption, Color::WHITE).ellipsis(Ellipsis::End),
+        ])
+        .align(Align::Center, Align::Center)
+        .height(line)
+    };
+    // (What it holds, and how high each is: an overlay is placed by its
+    // top left corner.)
+    let mut parts = Vec::new();
+    let mut heights = Vec::new();
+    if let Some(i) = timeline::current(&page.chapters, at) {
+        parts.push(text(timeline::label(&page.chapters[i])).bold());
+        heights.push(line);
+    }
+    // The picture is cut out of the sheet when the pointer comes to
+    // another one, not every time the view is built.
+    let tile = page.sprites.as_ref().and_then(|sprites| {
+        let sheet = state.images.get(&sprites.image)?;
+        let (x, y) = sprites.tile(at)?;
+        let mut last = page.preview.borrow_mut();
+        if last.as_ref().map(|(from, _)| *from) != Some((x, y)) {
+            *last = timeline::crop(&sheet, x, y, sprites.width, sprites.height)
+                .map(|tile| ((x, y), Arc::new(tile)));
+        }
+        last.as_ref().map(|(_, tile)| tile.clone())
+    });
+    if let Some(tile) = tile {
+        parts.push(image(&tile).width(WIDTH).height(HEIGHT).radius(2.0).clip());
+        heights.push(HEIGHT);
+    }
+    parts.push(text(format::duration(at)));
+    heights.push(line);
+    let height = heights.iter().sum::<f64>() + PAD * (heights.len() + 1) as f64;
+    let content = column(parts)
+        .gap(PAD)
+        .padding(Insets::uniform(PAD))
+        .width(WIDTH + 2.0 * PAD)
+        .fill(Color::rgba(0, 0, 0, 230))
+        .radius(4.0)
+        // (The pointer is the seek bar's, through it.)
+        .hit_through();
+    // Over the pointer, above the bar, within the window.
+    let window = cx.window_size();
+    let left =
+        (hover.x - WIDTH / 2.0 - PAD).clamp(0.0, (window.width - WIDTH - 2.0 * PAD).max(0.0));
+    let top = (hover.top - height - 6.0).max(0.0);
+    cx.overlay(OverlaySpec::new(content, Anchor::At(Point::new(left, top))));
 }
 
 /// The chapters along a seek bar `length` seconds long: each kind in its
@@ -469,4 +537,14 @@ fn seek_bar(
         .a11y_label("Position")
         .cursor(CursorIcon::Pointer)
         .on_drag(cx, move |s: &mut State, at| s.scrub(page_id, at))
+        // Where the pointer is over it: the moment shown in the preview.
+        .on_pointer(cx, move |event: &PointerEvent, s: &mut State| {
+            let over = event.kind != PointerEventKind::Leave && event.size.width > 0.0;
+            let hover = over.then(|| Hover {
+                fraction: (event.position.x / event.size.width).clamp(0.0, 1.0),
+                x: event.window_position.x,
+                top: event.window_position.y - event.position.y,
+            });
+            s.hover(page_id, hover);
+        })
 }

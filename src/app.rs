@@ -174,6 +174,13 @@ pub struct MediaPage {
     /// The parts the media's publisher marked along it, known once it
     /// plays.
     pub chapters: Vec<api::manage::Chapter>,
+    /// Its sheet of preview pictures, known once it plays.
+    pub sprites: Option<api::Sprites>,
+    /// Where the pointer is over the seek bar, while it is.
+    pub hover: Option<Hover>,
+    /// The preview picture last cut out of the sheet, and where from: the
+    /// view cuts one when the pointer comes to another.
+    pub preview: std::cell::RefCell<Option<Preview>>,
     /// The chapters this video was already taken past without asking: one
     /// gone back to plays.
     skipped: Vec<usize>,
@@ -203,6 +210,9 @@ impl MediaPage {
             subtitle: Select::new(Some(0)),
             subtitle_choices: 0,
             chapters: Vec::new(),
+            sprites: None,
+            hover: None,
+            preview: Default::default(),
             skipped: Vec::new(),
             stats: false,
             preparing: Default::default(),
@@ -217,6 +227,20 @@ impl MediaPage {
             _ => None,
         }
     }
+}
+
+/// A preview picture cut out of a media's sheet of them: where its top
+/// left corner is on the sheet, and the picture.
+pub type Preview = ((u32, u32), Arc<Pixmap>);
+
+/// The pointer over a media page's seek bar.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Hover {
+    /// How far along the bar, from 0 to 1.
+    pub fraction: f64,
+    /// Where in the window: the pointer across it, and the bar's top.
+    pub x: f64,
+    pub top: f64,
 }
 
 /// Where a media page's video stands.
