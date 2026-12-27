@@ -165,6 +165,8 @@ pub struct MediaPage {
     scrubs: u64,
     /// The quality menu: "Auto", then the player's renditions.
     pub quality: Select,
+    /// The speed menu: [`player::RATES`](crate::player::RATES).
+    pub speed: Select,
     /// The media's subtitle tracks and fonts, known once it plays.
     pub subtitles: Vec<api::Subtitle>,
     pub fonts: Vec<String>,
@@ -217,6 +219,7 @@ impl MediaPage {
             scrub: None,
             scrubs: 0,
             quality: Select::new(Some(0)),
+            speed: Select::new(Some(1)),
             subtitles: Vec::new(),
             fonts: Vec::new(),
             subtitle: Select::new(Some(0)),
@@ -384,6 +387,9 @@ pub struct State {
     /// kept from one video to the next.
     pub volume: f64,
     pub muted: bool,
+    /// How fast videos play, 1 as recorded: kept from one video to the
+    /// next too, as on the site.
+    pub rate: f32,
     /// The viewer turned subtitles off: videos start without them.
     pub subtitles_off: bool,
     /// How the signed-in user wants videos played (their profile's
@@ -428,6 +434,7 @@ impl State {
             icons: crate::view::Icons::new(),
             volume: 1.0,
             muted: false,
+            rate: 1.0,
             subtitles_off: false,
             settings: None,
             playlist_ui: PlaylistUi::new(),

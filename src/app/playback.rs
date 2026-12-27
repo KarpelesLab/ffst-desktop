@@ -221,6 +221,7 @@ impl State {
     pub(crate) fn playback_ready(&mut self, page_id: u64, result: api::Result<Opened>) {
         let showing = self.top().id == page_id;
         let subtitles_off = self.subtitles_off;
+        let rate = self.rate;
         if let Ok(Opened {
             settings: Some(settings),
             ..
@@ -260,6 +261,8 @@ impl State {
                 p.subtitles = subtitles;
                 p.fonts = fonts;
                 p.audio.set_selected(player.sound());
+                player.video.set_playback_rate(rate);
+                p.speed.set_selected(Some(player::rate_index(rate)));
                 p.quality.set_selected(Some(match player.quality() {
                     Quality::Auto => 0,
                     Quality::Fixed(i) => i + 1,
@@ -477,6 +480,19 @@ impl State {
         if let Some(player) = p.player() {
             player.set_quality(quality);
         }
+    }
+
+    /// The speed menu of page `page_id` chose: play at that speed, this
+    /// video and the ones after it.
+    pub fn speed_chosen(&mut self, page_id: u64) {
+        let Some(p) = self.media_page(page_id) else {
+            return;
+        };
+        let rate = player::RATES[p.speed.selected().unwrap_or(1).min(player::RATES.len() - 1)];
+        if let Some(player) = p.player() {
+            player.video.set_playback_rate(rate);
+        }
+        self.rate = rate;
     }
 
     /// The subtitles menu of page `page_id` chose. Turning them off, or on
@@ -704,6 +720,7 @@ impl State {
                     speed => format!("{:.1} Mb/s", speed as f64 / 1e6),
                 },
             ),
+            ("Speed", player::rate_label(video.playback_rate())),
             ("Subtitles", subtitles.unwrap_or_else(|| "none".into())),
             ("Chapter", chapter),
             (
@@ -741,6 +758,14 @@ impl State {
     pub fn audio_menu(&mut self) -> &mut Select {
         match self.pages.last_mut().map(|p| &mut p.kind) {
             Some(PageKind::Media(p)) => &mut p.audio,
+            _ => &mut self.spare_select,
+        }
+    }
+
+    /// The speed menu of the media page showing, for its widget.
+    pub fn speed_menu(&mut self) -> &mut Select {
+        match self.pages.last_mut().map(|p| &mut p.kind) {
+            Some(PageKind::Media(p)) => &mut p.speed,
             _ => &mut self.spare_select,
         }
     }

@@ -2391,3 +2391,59 @@ fn a_stream_with_several_sounds_has_a_menu_of_them() {
     app.state_mut().next_audio(id);
     assert_eq!(media_page(&app).subtitle.selected(), Some(1));
 }
+
+#[test]
+fn the_speed_is_chosen_and_kept_for_the_next_video() {
+    let rate = |app: &App<State>| media_page(app).player().unwrap().video.playback_rate();
+    let (mut app, id) = playing_app(600);
+    assert_eq!(rate(&app), 1.0);
+    assert!(app.click(Role::ComboBox, "Speed"));
+    app.render_once();
+    shot(&mut app, "stage-speed");
+    // The site's choices.
+    for speed in ["0.75x", "1x", "1.25x", "1.5x"] {
+        assert!(app.find(Role::ListItem, speed).is_some(), "{speed}");
+    }
+    assert!(app.click(Role::ListItem, "1.5x"));
+    assert_eq!(rate(&app), 1.5);
+    let stats = app.state().stats(id);
+    assert!(stats.contains(&("Speed", "1.5x".into())));
+
+    // The next video opens at it, and says so.
+    let player = crate::player::Player::idle(Duration::from_secs(600));
+    app.state_mut().playback_ready(id, Ok(Opened::bare(player)));
+    assert_eq!(rate(&app), 1.5);
+    assert_eq!(media_page(&app).speed.selected(), Some(3));
+}
+
+#[test]
+fn a_narrow_window_keeps_every_control_of_the_video() {
+    stipple::anim::set_reduced_motion(Some(true));
+    let state = State::new(Images::new(0));
+    let mut app = crate::build(state).logical_size(Size::new(640.0, 700.0));
+    app.state_mut().open_media(media(1));
+    let id = app.state().top().id;
+    let sounds = ["ja", "en"].map(|language| crate::hls::Sound {
+        url: format!("https://sample/audio/{language}.m3u8"),
+        group: "audio".into(),
+        name: String::new(),
+        language: Some(language.into()),
+        default: false,
+    });
+    let player = crate::player::Player::idle_with(Duration::from_secs(600), sounds.into());
+    let mut opened = Opened::bare(player);
+    opened.subtitles = subtitles(&["fr-FR"]);
+    opened.chapters = vec![chapter("content", 0.0, "A chapter with a rather long name")];
+    app.state_mut().playback_ready(id, Ok(opened));
+    shot(&mut app, "stage-narrow");
+    let window = app.accessibility_tree().expect("a tree").bounds;
+    // Every menu and the last button are within the window, the volume's
+    // slider having made room.
+    for menu in ["Audio", "Subtitles", "Speed", "Quality"] {
+        let bounds = app.find(Role::ComboBox, menu).expect(menu).bounds;
+        assert!(bounds.max_x() <= window.max_x(), "{menu}: {bounds:?}");
+    }
+    let screen = app.find(Role::Button, "Full screen").expect("the button");
+    assert!(screen.bounds.max_x() <= window.max_x());
+    assert!(app.find(Role::Button, "Mute").is_some());
+}

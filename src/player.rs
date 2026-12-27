@@ -46,6 +46,23 @@ const STALLED: Duration = Duration::from_secs(3);
 /// the first measured.
 const FIRST_HEIGHT: u32 = 480;
 
+/// The speeds there are to play at, as on the site: times the speed the
+/// video was recorded at.
+pub const RATES: [f32; 4] = [0.75, 1.0, 1.25, 1.5];
+
+/// What a speed goes by in its menu: `1.25x`.
+pub fn rate_label(rate: f32) -> String {
+    format!("{rate}x")
+}
+
+/// Which of [`RATES`] `rate` is: the nearest.
+pub fn rate_index(rate: f32) -> usize {
+    let off = |i: &usize| (RATES[*i] - rate).abs();
+    (0..RATES.len())
+        .min_by(|a, b| off(a).total_cmp(&off(b)))
+        .unwrap_or(1)
+}
+
 /// Which rendition to play.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Quality {
@@ -968,6 +985,17 @@ mod tests {
         let i = choose(&ladder, &unusable, Quality::Fixed(6), 50_000_000, 1080).unwrap();
         assert_eq!(ladder[i].height, 720, "the largest that does decode");
         assert_eq!(choose(&ladder, &[true; 7], Quality::Auto, 0, 480), None);
+    }
+
+    #[test]
+    fn the_speeds_are_the_sites() {
+        let labels: Vec<String> = RATES.iter().map(|r| rate_label(*r)).collect();
+        assert_eq!(labels, ["0.75x", "1x", "1.25x", "1.5x"]);
+        assert_eq!(rate_index(1.0), 1);
+        assert_eq!(rate_index(1.5), 3);
+        // One that isn't of them: the nearest.
+        assert_eq!(rate_index(2.0), 3);
+        assert_eq!(rate_index(0.8), 0);
     }
 
     #[test]

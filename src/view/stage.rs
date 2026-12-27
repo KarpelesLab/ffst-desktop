@@ -16,7 +16,7 @@ use crate::api::Media;
 use crate::api::manage::Chapter;
 use crate::app::{Hover, MediaPage, Playback, State, VIDEO};
 use crate::format;
-use crate::player::Player;
+use crate::player::{Player, RATES, rate_label};
 use crate::timeline::{self, Skip};
 
 /// The height of what is under the picture: the seek bar, and the
@@ -185,8 +185,9 @@ pub fn stage(
         None => Element::layers(layers).grow(1.0),
     };
 
+    let width = size.unwrap_or(cx.window_size()).width;
     let bar = match player {
-        Some(player) => controls(state, cx, page_id, page, player),
+        Some(player) => controls(state, cx, page_id, page, player, width),
         None => Element::boxed(BoxStyle::filled(BAR_COLOR)).height(BAR),
     };
     match size {
@@ -282,6 +283,36 @@ fn fraction(at: Duration, length: Duration) -> f64 {
     }
 }
 
+/// The width of the volume's slider.
+const VOLUME: f64 = 84.0;
+
+/// How the controls share a bar with `room` across, its parts `gap`
+/// apart: whether the volume's slider is there (its button and the keys
+/// do without), and how wide each of the menus is, which would like to be
+/// `menus` wide. A bar too narrow for all loses the slider first, then
+/// its menus narrow together, down to what still shows a choice.
+fn fit(room: f64, gap: f64, menus: &[f64]) -> (bool, Vec<f64>) {
+    /// The buttons (play, sound, whole screen) and the time.
+    const FIXED: f64 = 3.0 * 36.0 + 100.0;
+    const NARROWEST: f64 = 64.0;
+    // (The gaps: between the fixed parts, the space that pushes the rest
+    // to the right, and each menu.)
+    let gaps = gap * (4.0 + menus.len() as f64);
+    let wanted: f64 = menus.iter().sum();
+    let left = room - FIXED - gaps;
+    if wanted + VOLUME + gap <= left {
+        return (true, menus.to_vec());
+    }
+    if wanted <= left || wanted <= 0.0 {
+        return (false, menus.to_vec());
+    }
+    let scale = (left / wanted).max(0.0);
+    (
+        false,
+        menus.iter().map(|w| (w * scale).max(NARROWEST)).collect(),
+    )
+}
+
 /// What is under the picture: the seek bar, and under it play, where it
 /// is and in which chapter, the sound, the subtitles, the quality, the
 /// whole screen.
@@ -291,6 +322,7 @@ fn controls(
     page_id: u64,
     page: &MediaPage,
     player: &Player,
+    width: f64,
 ) -> Element {
     let theme = *cx.theme();
     let icons = &state.icons;
@@ -338,7 +370,7 @@ fn controls(
     .on_tap(cx, State::toggle_mute);
     let volume = if state.muted { 0.0 } else { state.volume };
     let volume = slider(cx, volume, |s: &mut State, v| s.set_volume(v))
-        .width(84.0)
+        .width(VOLUME)
         .a11y_label(format!("Volume, {}%", (volume * 100.0).round()));
 
     // "Auto" says what it settled on.
@@ -352,7 +384,12 @@ fn controls(
         s.quality_menu()
     })
     .on_change(cx, move |s: &mut State| s.quality_chosen(page_id))
-    .width(176.0);
+    .a11y_label("Quality");
+
+    let speeds: Vec<String> = RATES.iter().map(|rate| rate_label(*rate)).collect();
+    let speed = select(cx, &speeds, &page.speed, |s: &mut State| s.speed_menu())
+        .on_change(cx, move |s: &mut State| s.speed_chosen(page_id))
+        .a11y_label("Speed");
 
     // Only where the stream has several.
     let sounds = player.sounds();
@@ -364,7 +401,6 @@ fn controls(
             .collect();
         select(cx, &choices, &page.audio, |s: &mut State| s.audio_menu())
             .on_change(cx, move |s: &mut State| s.audio_chosen(page_id))
-            .width(150.0)
             .a11y_label("Audio")
     });
 
@@ -377,7 +413,6 @@ fn controls(
             s.subtitle_menu()
         })
         .on_change(cx, move |s: &mut State| s.subtitle_chosen(page_id))
-        .width(150.0)
         .a11y_label("Subtitles")
     });
 
@@ -388,12 +423,31 @@ fn controls(
     }
     .on_tap(cx, State::toggle_fullscreen);
 
+    // The menus there are, each as wide as the bar has room for.
+    let menus: Vec<(Element, f64)> = [
+        audio.map(|menu| (menu, 150.0)),
+        subtitles.map(|menu| (menu, 150.0)),
+        Some((speed, 92.0)),
+        Some((quality, 176.0)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let wanted: Vec<f64> = menus.iter().map(|(_, width)| *width).collect();
+    let room = width - 2.0 * theme.spacing.sm;
+    let (slider, widths) = fit(room, theme.spacing.sm, &wanted);
     let mut parts = vec![play, time];
-    parts.extend(chapter);
-    parts.extend([spacer(), sound, volume]);
-    parts.extend(audio);
-    parts.extend(subtitles);
-    parts.extend([quality, screen]);
+    // (A bar that narrow has no room to name the chapter either.)
+    parts.extend(chapter.filter(|_| slider));
+    parts.extend([spacer(), sound]);
+    parts.extend(slider.then_some(volume));
+    parts.extend(
+        menus
+            .into_iter()
+            .zip(widths)
+            .map(|((menu, _), width)| menu.width(width)),
+    );
+    parts.push(screen);
     let buttons = row(parts)
         .gap(theme.spacing.sm)
         .align(Align::Start, Align::Center)
@@ -563,4 +617,33 @@ fn seek_bar(
             });
             s.hover(page_id, hover);
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fit;
+
+    /// The menus of a video with several sounds and subtitles: sound,
+    /// subtitles, speed, quality.
+    const ALL: [f64; 4] = [150.0, 150.0, 92.0, 176.0];
+
+    #[test]
+    fn the_controls_fit_the_bar_they_are_given() {
+        // Room for everything.
+        assert_eq!(fit(1064.0, 8.0, &ALL), (true, ALL.to_vec()));
+        // Not for the volume's slider.
+        assert_eq!(fit(860.0, 8.0, &ALL), (false, ALL.to_vec()));
+        // Nor for the menus as they would be: they narrow together, and
+        // fill what there is.
+        let (slider, widths) = fit(582.0, 8.0, &ALL);
+        assert!(!slider);
+        assert!(widths.iter().zip(ALL).all(|(w, wanted)| *w < wanted));
+        let taken: f64 = widths.iter().sum::<f64>() + 208.0 + 8.0 * 8.0;
+        assert!(taken <= 582.0 + 20.0, "{widths:?}");
+        // But not to nothing.
+        assert!(fit(200.0, 8.0, &ALL).1.iter().all(|w| *w == 64.0));
+        // The usual two (speed, quality) keep the slider in a narrow bar.
+        assert_eq!(fit(582.0, 8.0, &ALL[2..]), (false, ALL[2..].to_vec()));
+        assert_eq!(fit(640.0, 8.0, &ALL[2..]), (true, ALL[2..].to_vec()));
+    }
 }
