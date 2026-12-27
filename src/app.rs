@@ -315,6 +315,9 @@ pub struct State {
     pub api: Api,
     pub images: Images,
     pub account: Account,
+    /// The signed-in user's own channels (none while that isn't known).
+    /// See [`owns`](Self::owns).
+    pub mine: Loadable<Vec<Channel>>,
     /// The signed-in user's media profile: their content preferences, which
     /// the feeds are filtered by.
     profile: Option<String>,
@@ -356,6 +359,7 @@ impl State {
             api: Api::anonymous(),
             images,
             account: Account::SignedOut,
+            mine: Loadable::Ready(Vec::new()),
             profile: None,
             pages: Vec::new(),
             search: TextInput::new(),
@@ -943,12 +947,37 @@ impl State {
         );
     }
 
+    /// Whether the channel with this id or key is one of the signed-in
+    /// user's own: one they can upload to and manage.
+    #[allow(dead_code)] // until the pages that manage a channel use it
+    pub fn owns(&self, channel: &str) -> bool {
+        self.mine
+            .ready()
+            .is_some_and(|mine| mine.iter().any(|c| c.id == channel || c.key == channel))
+    }
+
+    /// Ask again which channels are the signed-in user's.
+    pub fn load_mine(&mut self) {
+        if !self.signed_in() {
+            self.mine = Loadable::Ready(Vec::new());
+            return;
+        }
+        self.mine = Loadable::Loading;
+        let api = self.api.clone();
+        self.run(Api::my_channels, move |s, result| {
+            if s.api.same_session(&api) {
+                s.mine = result.into();
+            }
+        });
+    }
+
     /// Fetch again what depends on who is signed in, on every page open:
     /// what they like and follow, and, when their content preferences are
     /// not the ones the lists were made with, the lists.
     fn reload_personal(&mut self, profile: Option<String>) {
         let lists = self.profile != profile;
         self.profile = profile;
+        self.load_mine();
         // Nobody's list of followed channels can stay up.
         if !self.signed_in() {
             self.pages

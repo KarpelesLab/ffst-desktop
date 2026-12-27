@@ -469,6 +469,13 @@ impl Api {
         Ok(list(r.data.as_ref(), channel))
     }
 
+    /// The signed-in user's own channels: those they can upload to and
+    /// manage.
+    pub fn my_channels(&self) -> Result<Vec<Channel>> {
+        let r = self.get("Channel", json!({}))?;
+        Ok(list(r.data.as_ref(), channel))
+    }
+
     /// The signed-in user's media profile: what holds their content
     /// preferences (which audiences they want listed), by its id.
     pub fn media_profile(&self) -> Result<Option<String>> {
