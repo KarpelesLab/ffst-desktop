@@ -15,14 +15,18 @@ and [rsurl](https://github.com/KarpelesLab/rsurl) (HTTP).
   `@channel/~playlist`, or a link pasted) opens that page instead, unlisted
   playlists included.
 - A video's page: the video playing, what it is, its channel, its comments.
-- A channel's page: its banner, its videos and its playlists.
+- A channel's page: its banner, its videos and its playlists, more of them loading as
+  you scroll, with a field that finds those whose names start with what
+  you type.
 - A playlist's page: its videos in their order, and what it is about on
   other sites. A video opened from it plays the playlist through: the list
-  shows under the video, with the one before and the next a button away,
-  and the next starts when one ends. `@channel/~playlist/3` (or a link to
-  it) opens the third that way.
+  shows beside the video (under it in a narrow window), open on the one
+  playing, with the one before and the next a button away, and the next
+  starts when one ends. `@channel/~playlist/3` (or a link to it) opens the
+  third that way.
 - Signed in: like videos, follow channels, comment, and the list of channels
-  you follow. Your content preferences on the site apply to the feeds.
+  you follow; add a playlist to your watchlist on the site, or take it out.
+  Your content preferences on the site apply to the feeds.
 - Signed in, your own channels ("My channels" in the Account menu): make
   one, and from each, upload to it. On a channel of yours, all of its
   videos, the private, unlisted and not yet ready ones included, each
@@ -51,12 +55,21 @@ and [rsurl](https://github.com/KarpelesLab/rsurl) (HTTP).
   in the playlist, as it arrives.
 
 On your own channels, signed in: all of a channel's playlists (the unlisted
-and the private ones too), a new one, and on a playlist's page its name, who
-sees it, its videos (add some of the channel's, take some out, move them
-with Up and Down or by dragging one onto the place it should take), a find
-and replace over its videos' titles, and its links to IMDb, TMDB, TheTVDB,
-MyAnimeList, AniList and Kitsu. A video of yours has "Add to playlist" on
-its page.
+and the private ones too), a new one, and on a playlist's page its name in
+each language it has one in, who sees it, its videos (add some of the
+channel's, take some out, move them with Up and Down, to a place you type,
+or by dragging one onto the place it should take), a find and replace over
+its videos' titles, and its links to IMDb, TMDB, TheTVDB, MyAnimeList,
+AniList and Kitsu. A video of yours has "Add to playlist" on its page.
+
+The find and replace takes a regular expression unless you turn that off,
+and its replacement is read as the site reads it: `$1`, `$2`… for what the
+groups caught, `$<name>` for a named one, `$&` for all that was found.
+`^(.*) - (\d+)$` with `$2. $1` turns "Show - 07" into "07. Show". The
+expressions are the [regex](https://docs.rs/regex) crate's, not
+JavaScript's as on the site: no look-ahead or look-behind, no
+back-references (`\1`) in what to find, and `\d`, `\w` and `\b` know every
+script's digits and letters.
 
 A channel or a video renamed or deleted is so on every page open: the
 cards of the lists follow, and the pages of what is gone close.

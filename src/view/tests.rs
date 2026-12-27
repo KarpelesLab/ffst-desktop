@@ -1703,7 +1703,8 @@ fn a_video_opened_from_a_playlist_plays_on_through_it() {
     assert_eq!(playing(&app), ("key2".into(), Some(1)));
     shot(&mut app, "playlist-playing");
     assert!(app.find_text("2 of 5").is_some());
-    assert!(app.find_text("Now playing").is_some());
+    let now = format!("Now playing: 2. {}", media(2).name);
+    assert!(app.find_text(&now).is_some());
     assert!(app.find_text(&media(2).name).is_some());
 
     assert!(app.click(Role::Button, "Next"));
@@ -1820,6 +1821,15 @@ fn the_owner_of_a_playlist_names_it_and_its_videos_and_links_it() {
     shot(&mut app, "playlist-rename");
     assert!(app.find_text("Rename the playlist").is_some());
     assert_eq!(app.state().playlist_ui.name.text(), "Mornings");
+    // Its names, in the languages it has one in, come from the platform.
+    app.click(Role::Button, "Save");
+    assert!(!app.state().playlist_ui.busy);
+    let opened = app.state().playlist_dialog_opened();
+    let names = serde_json::json!({"en-US": "Mornings", "fr-FR": "Matins"});
+    app.state_mut()
+        .playlist_names_loaded(opened, Ok(names.as_object().unwrap().clone()));
+    shot(&mut app, "playlist-rename-languages");
+    assert!(app.find_text("Its name in").is_some());
     // The dialog's field is the second: the search field is the first.
     assert!(click_field(&mut app, 1));
     assert!(app.type_text("!"));
@@ -1897,7 +1907,8 @@ fn the_owner_of_a_channel_sees_all_its_playlists_and_makes_one() {
     // Nothing to make without a name.
     app.click(Role::Button, "Create");
     assert!(!app.state().playlist_ui.busy);
-    assert!(click_field(&mut app, 1));
+    // (After the bar's search field and the playlists' own.)
+    assert!(click_last_field(&mut app));
     assert!(app.type_text("Evenings"));
     assert!(app.click(Role::Button, "Create"));
     assert!(app.state().playlist_ui.busy);
@@ -2274,4 +2285,284 @@ fn an_address_goes_into_the_playlist_its_title_names_or_a_new_one() {
         app.state().uploads.link_playlist().map(|p| p.id.as_str()),
         Some("chpls-3")
     );
+}
+
+// ---- Playlists: beside the video, a channel's list, moving, expressions ----
+
+/// The sample playlist's page, `count` videos in it.
+fn open_long_playlist(app: &mut App<State>, count: u32) -> u64 {
+    let playlist = Playlist {
+        items: u64::from(count),
+        ..playlist()
+    };
+    app.state_mut()
+        .open_playlist(playlist, "Sample Channel".into());
+    let id = app.state().top().id;
+    app.state_mut()
+        .playlist_items_loaded(id, 1, Ok(items(1..count + 1)));
+    app.render_once();
+    app.render_once();
+    id
+}
+
+/// Where the element with `role` named `name` is drawn.
+fn bounds(app: &mut App<State>, role: Role, name: &str) -> Rect {
+    app.render_once();
+    let node = app.find(role, name);
+    node.unwrap_or_else(|| panic!("no {role:?} named {name:?}"))
+        .bounds
+}
+
+#[test]
+fn a_playlist_shows_beside_its_video_in_a_short_window() {
+    // The window the app opens in: 1280 by 800.
+    let mut app = app();
+    open_long_playlist(&mut app, 30);
+    let id = app.state().top().id;
+    app.state_mut().open_playlist_item(id, 19);
+    shot(&mut app, "playlist-beside");
+    assert_eq!(playing(&app), ("key20".into(), Some(19)));
+    assert!(app.find_text("20 of 30").is_some());
+
+    // Beside the video (the page's column ends with its Like button), all
+    // of it within the window: nothing to scroll to.
+    let column = bounds(&mut app, Role::Button, "Like").max_x();
+    let title = bounds(&mut app, Role::Button, "Playlist Mornings");
+    assert!(title.origin.x > column, "{title:?} {column}");
+    for name in ["Previous", "Next"] {
+        let button = bounds(&mut app, Role::Button, name);
+        assert!(button.origin.x > column && button.max_y() < 800.0);
+    }
+    // Its list opens on the video playing, the ones around it in view.
+    let now = format!("Now playing: 20. {}", media(20).name);
+    let now = app.find_text(&now).expect("the one playing").bounds;
+    assert!(
+        now.origin.y > title.max_y() && now.max_y() < 760.0,
+        "{now:?}"
+    );
+    assert!(
+        app.find(Role::Button, &format!("1. {}", media(1).name))
+            .is_none()
+    );
+    let next = format!("21. {}", media(21).name);
+    assert!(bounds(&mut app, Role::Button, &next).max_y() < 800.0);
+    // The page's heading still shows under the video.
+    let heading = app.find_text(&media(20).name).expect("the title");
+    assert!(heading.bounds.max_y() < 800.0);
+
+    // Another from the list plays in its place, and the list follows.
+    assert!(app.click(Role::Button, &next));
+    assert_eq!(playing(&app), ("key21".into(), Some(20)));
+    assert!(app.click(Role::Button, "Next"));
+    assert_eq!(playing(&app), ("key22".into(), Some(21)));
+    shot(&mut app, "playlist-beside-next");
+    let now = format!("Now playing: 22. {}", media(22).name);
+    let now = app.find_text(&now).expect("the one playing").bounds;
+    assert!(
+        now.origin.y > title.max_y() && now.max_y() < 760.0,
+        "{now:?}"
+    );
+}
+
+#[test]
+fn a_playlist_goes_under_its_video_where_there_is_no_room_beside() {
+    stipple::anim::set_reduced_motion(Some(true));
+    let mut app = crate::build(State::new(Images::new(0))).logical_size(Size::new(820.0, 800.0));
+    app.render_once();
+    open_playlist(&mut app);
+    let id = app.state().top().id;
+    app.state_mut().open_playlist_item(id, 1);
+    shot(&mut app, "playlist-under");
+    let video = bounds(&mut app, Role::Button, "Play");
+    let next = bounds(&mut app, Role::Button, "Next");
+    // Under it and no wider than the page's column, its top (where it
+    // stands, the ways on) in the window.
+    assert!(
+        next.origin.y > video.max_y() && next.max_y() < 800.0,
+        "{next:?}"
+    );
+    app.scroll_by(600.0);
+    let column = bounds(&mut app, Role::Button, "Like").max_x();
+    assert!(bounds(&mut app, Role::Button, "Next").max_x() <= column);
+    let now = format!("Now playing: 2. {}", media(2).name);
+    assert!(app.find_text(&now).is_some());
+    assert!(app.click(Role::Button, "Next"));
+    assert_eq!(playing(&app), ("key3".into(), Some(2)));
+}
+
+#[test]
+fn a_channels_playlists_page_in_as_the_list_is_scrolled_and_are_searched() {
+    let mut app = app();
+    app.state_mut().open_channel("sample");
+    let id = app.state().top().id;
+    if let Some(PageKind::Channel(page)) = app.state_mut().pages.last_mut().map(|p| &mut p.kind) {
+        page.channel = Loadable::Ready(channel());
+    }
+    app.state_mut().set_channel_tab(id, ChannelTab::Playlists);
+    let named = |names: std::ops::Range<u32>, pages, total| {
+        Ok(ApiPage {
+            items: names
+                .map(|n| Playlist {
+                    id: format!("chpls-{n}"),
+                    name: format!("Season {n}"),
+                    ..playlist()
+                })
+                .collect(),
+            pages,
+            total,
+        })
+    };
+    let epoch = app.state_mut().channel_playlists_epoch(id);
+    app.state_mut()
+        .channel_playlists_loaded(id, epoch, named(1..13, 2, 15));
+    shot(&mut app, "channel-playlists-paged");
+    assert!(app.find_text("15 playlists").is_some());
+    assert!(app.find(Role::Button, "Season 1").is_some());
+    // Somebody else's: nothing says who sees each.
+    assert!(app.find(Role::Button, "New playlist").is_none());
+
+    // Scrolled to its end, it asks for the next page.
+    let listing = |app: &App<State>| match top(app) {
+        PageKind::Channel(page) => (page.listing.loading, page.listing.page),
+        other => panic!("not a channel: {other:?}"),
+    };
+    let list = bounds(&mut app, Role::Button, "Season 3").center();
+    app.hover_at(list);
+    for _ in 0..12 {
+        app.scroll_by(400.0);
+        app.render_once();
+        app.run_pending();
+    }
+    assert_eq!(listing(&app), (true, 1));
+    shot(&mut app, "channel-playlists-more");
+    app.state_mut()
+        .channel_playlists_loaded(id, epoch, named(13..16, 2, 15));
+    app.render_once();
+    app.render_once();
+    assert!(app.find(Role::Button, "Season 15").is_some());
+    app.run_pending();
+    assert_eq!(listing(&app), (false, 2));
+
+    // Searched from its field: the second, after the bar's.
+    assert!(click_field(&mut app, 1));
+    assert!(app.type_text("Season 1"));
+    assert!(app.press_key(KeyInput::Enter));
+    let PageKind::Channel(page) = top(&app) else {
+        unreachable!()
+    };
+    assert_eq!(page.listing.asked, "Season 1");
+    let searched = app.state_mut().channel_playlists_epoch(id);
+    assert_ne!(searched, epoch);
+    app.state_mut()
+        .channel_playlists_loaded(id, searched, named(10..13, 1, 3));
+    shot(&mut app, "channel-playlists-searched");
+    assert!(app.find_text("3 playlists").is_some());
+    assert!(app.find(Role::Button, "Season 2").is_none());
+    // The field is still the one typed in.
+    assert!(app.type_text("1"));
+    assert!(app.press_key(KeyInput::Enter));
+    let found = app.state_mut().channel_playlists_epoch(id);
+    app.state_mut()
+        .channel_playlists_loaded(id, found, named(0..0, 0, 0));
+    app.render_once();
+    assert!(
+        app.find_text("No playlist's name starts with “Season 11”.")
+            .is_some()
+    );
+    assert!(app.click(Role::Button, "Clear"));
+    let PageKind::Channel(page) = top(&app) else {
+        unreachable!()
+    };
+    assert!(page.listing.asked.is_empty() && page.listing.loading);
+}
+
+#[test]
+fn the_owner_moves_a_video_to_a_place_typed() {
+    let mut app = app();
+    own(&mut app);
+    open_playlist(&mut app);
+    let choose = format!("Choose a place for {}", media(4).name);
+    assert!(app.click(Role::Button, &choose));
+    shot(&mut app, "playlist-move");
+    assert!(app.find_text("Move to position").is_some());
+    assert!(app.find_text("Current position: 4").is_some());
+    // Where it is already is nowhere to move it.
+    app.click(Role::Button, "Move");
+    assert!(app.state().playlist_ui.dialog.is_some());
+    app.state_mut().playlist_ui.position.set_text("9");
+    app.render_once();
+    assert!(app.find_text("Enter a position from 1 to 5.").is_some());
+    app.click(Role::Button, "Move");
+    assert!(app.state().playlist_ui.dialog.is_some());
+    app.state_mut().playlist_ui.position.set_text("");
+    assert!(click_last_field(&mut app));
+    assert!(app.type_text("1"));
+    assert!(app.press_key(KeyInput::Enter));
+    assert_eq!(app.state().playlist_ui.dialog, None);
+    assert_eq!(order(&app), ["key4", "key1", "key2", "key3", "key5"]);
+    app.render_once();
+    assert!(app.find_text("Move to position").is_none());
+}
+
+#[test]
+fn a_bulk_rename_takes_a_regular_expression_and_says_when_it_isnt_one() {
+    let mut app = app();
+    own(&mut app);
+    let id = open_playlist(&mut app);
+    assert!(app.click(Role::Button, "Bulk rename videos"));
+    assert!(app.state().playlist_ui.regex);
+    app.state_mut().playlist_ui.find.set_text(r"^(.*) #(\d+)$");
+    app.state_mut().playlist_ui.replace.set_text("$2 - $1");
+    shot(&mut app, "playlist-bulk-rename-regex");
+    assert!(app.find_text("5 of 5 titles will change").is_some());
+    let renamed = format!("2 - {}", media(2).name.trim_end_matches(" #2"));
+    assert!(app.find_text(&renamed).is_some());
+
+    app.state_mut().playlist_ui.find.set_text(r"(.*) #(\d+");
+    shot(&mut app, "playlist-bulk-rename-unreadable");
+    assert!(
+        app.find_text("This isn't a regular expression the app reads: unclosed group.")
+            .is_some()
+    );
+    assert!(app.find_text("5 of 5 titles will change").is_none());
+    app.click(Role::Button, "Rename 0 videos");
+    assert!(!app.state().playlist_ui.busy);
+    // Read as it is written, the same finds nothing, and says no more.
+    assert!(app.click(Role::Switch, "Regular expression"));
+    assert!(!app.state().playlist_ui.regex);
+    app.render_once();
+    assert!(app.find_text("0 of 5 titles will change").is_some());
+    assert!(app.click(Role::Switch, "Regular expression"));
+    app.state_mut().playlist_ui.find.set_text(r"^(.*) #(\d+)$");
+    app.render_once();
+    assert!(app.click(Role::Button, "Rename 5 videos"));
+    assert!(app.state().playlist_ui.busy);
+    app.state_mut().bulk_renamed(id, 5, Vec::new());
+    app.render_once();
+    assert!(app.find(Role::Button, &renamed).is_some());
+}
+
+#[test]
+fn a_playlist_is_added_to_the_watchlist_by_who_is_signed_in() {
+    let mut app = app();
+    let id = open_playlist(&mut app);
+    assert!(app.click(Role::Button, "Add to watchlist"));
+    app.render_once();
+    assert!(
+        app.find_text("Sign in to keep playlists in your watchlist.")
+            .is_some()
+    );
+    app.state_mut().account = Account::SignedIn {
+        user: Some(User { name: "Ada".into() }),
+        kept: Kept::Stored,
+    };
+    app.render_once();
+    assert!(app.click(Role::Button, "Add to watchlist"));
+    shot(&mut app, "playlist-followed");
+    assert!(app.find(Role::Button, "Remove from watchlist").is_some());
+    // The platform said no: it is not in it after all.
+    app.state_mut()
+        .playlist_followed(id, true, Err(crate::api::Error::new("No.")));
+    app.render_once();
+    assert!(app.find(Role::Button, "Add to watchlist").is_some());
 }

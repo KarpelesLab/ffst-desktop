@@ -18,6 +18,9 @@ const PER_PAGE: u32 = 100;
 /// No playlist is read past this many pages, whatever the platform says
 /// there are.
 const MOST_PAGES: u32 = 200;
+/// How many of a channel's playlists its page asks for at a time, as the
+/// site does.
+const LISTED: u32 = 12;
 
 /// Who a playlist is listed for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -257,6 +260,36 @@ pub fn rename(playlist_id: &str, names: Map<String, Value>) -> Call {
     )
 }
 
+/// Keep a playlist in the user's watchlist (follow it), or take it out.
+pub fn follow(channel_id: &str, playlist_id: &str, follow: bool) -> Call {
+    let verb = if follow { "follow" } else { "unfollow" };
+    call(
+        "POST",
+        format!("Channel/{channel_id}/Playlist/{playlist_id}:{verb}"),
+        json!({}),
+    )
+}
+
+/// What a page of a channel's playlists is asked for with: the public
+/// ones, or `all` of them for its owner; those whose names start with
+/// `search`, when there is one.
+fn listed(channel_id: &str, all: bool, search: &str, page: u32) -> Value {
+    let mut params = json!({
+        "Channel__": channel_id,
+        "page_no": page,
+        "results_per_page": LISTED,
+        "image_variation": [COVER],
+    });
+    if !all {
+        params["Visibility"] = json!("public");
+    }
+    let search = search.trim();
+    if !search.is_empty() {
+        params["Name"] = json!({ "$prefix": search });
+    }
+    params
+}
+
 /// Put a media at the end of a playlist.
 pub fn add_item(playlist_id: &str, media_id: &str) -> Call {
     call(
@@ -337,18 +370,43 @@ impl Api {
         Ok(playlist(&self.send(create(channel_id, name, visibility))?))
     }
 
+    /// A page of a channel's playlists (see [`listed`]).
+    pub fn channel_playlists(
+        &self,
+        channel_id: &str,
+        all: bool,
+        search: &str,
+        page: u32,
+    ) -> Result<Page<Playlist>> {
+        let r = self.get("Channel/Playlist", listed(channel_id, all, search, page))?;
+        let items = r.data.as_ref().and_then(Value::as_array);
+        Ok(page_of(&r, items.map(Vec::as_slice), playlist))
+    }
+
     /// Every playlist of a channel, as its owner sees them: the unlisted
     /// and the private ones too.
     pub fn all_playlists(&self, channel_id: &str) -> Result<Vec<Playlist>> {
-        let r = self.get(
-            "Channel/Playlist",
-            json!({
-                "Channel__": channel_id,
-                "results_per_page": PER_PAGE,
-                "image_variation": [COVER],
-            }),
-        )?;
-        Ok(list(r.data.as_ref(), playlist))
+        let mut playlists = Vec::new();
+        let mut page = 1;
+        loop {
+            let r = self.get(
+                "Channel/Playlist",
+                json!({
+                    "Channel__": channel_id,
+                    "page_no": page,
+                    "results_per_page": PER_PAGE,
+                    "image_variation": [COVER],
+                }),
+            )?;
+            let got = list(r.data.as_ref(), playlist);
+            let pages = count(&r.paging.as_ref().unwrap_or(&Value::Null)["page_max"]) as u32;
+            let last = got.is_empty() || page >= pages.min(MOST_PAGES);
+            playlists.extend(got);
+            if last {
+                return Ok(playlists);
+            }
+            page += 1;
+        }
     }
 
     /// Everything a playlist holds, in its order.
@@ -509,6 +567,18 @@ mod tests {
             )
         );
         assert_eq!(
+            sent(follow("chan-1", "chpls-1", true)),
+            (
+                "POST",
+                "Channel/chan-1/Playlist/chpls-1:follow".into(),
+                "{}".into()
+            )
+        );
+        assert_eq!(
+            sent(follow("chan-1", "chpls-1", false)).1,
+            "Channel/chan-1/Playlist/chpls-1:unfollow"
+        );
+        assert_eq!(
             sent(add_item("chpls-1", "chmed-1")),
             (
                 "POST",
@@ -564,6 +634,23 @@ mod tests {
                 "{}".into()
             )
         );
+    }
+
+    /// As the site's channel page asks: twelve at a time, the public ones
+    /// unless its owner asks, by the start of their names.
+    #[test]
+    fn a_channels_playlists_are_listed_a_page_at_a_time_and_searched_by_name() {
+        assert_eq!(
+            listed("chan-1", false, "", 1),
+            json!({
+                "Channel__": "chan-1", "Visibility": "public", "page_no": 1,
+                "results_per_page": 12, "image_variation": [COVER],
+            })
+        );
+        let mine = listed("chan-1", true, " Sas ", 3);
+        assert_eq!(mine["Visibility"], Value::Null);
+        assert_eq!(mine["page_no"], json!(3));
+        assert_eq!(mine["Name"], json!({ "$prefix": "Sas" }));
     }
 
     #[test]

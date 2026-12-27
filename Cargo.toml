@@ -17,6 +17,8 @@ klbfw = "0.2"
 rsurl = "0.1.23"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Find and replace over a playlist's titles.
+regex = "1.13"
 
 # What `cargo stipple` packages the app as (`cargo stipple linux`: the
 # binary, a .desktop file and the icons, under a prefix).

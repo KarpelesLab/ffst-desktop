@@ -286,6 +286,9 @@ pub struct Playlist {
     pub name_text: String,
     /// What it is about, on other sites.
     pub links: Vec<ExternalLink>,
+    /// How many keep it in their watchlist, and whether the user does.
+    pub followers: u64,
+    pub followed: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -395,22 +398,9 @@ impl Api {
         Ok(channel)
     }
 
-    /// A channel's public playlists.
-    pub fn playlists(&self, channel_id: &str) -> Result<Vec<Playlist>> {
-        let r = self.get(
-            "Channel/Playlist",
-            json!({
-                "Channel__": channel_id,
-                "Visibility": "public",
-                "results_per_page": 100,
-                "image_variation": [COVER],
-            }),
-        )?;
-        Ok(list(r.data.as_ref(), playlist))
-    }
-
     /// A playlist of a channel, each by its key or its id. Unlike
-    /// [`playlists`](Self::playlists), this also finds an unlisted one.
+    /// [`channel_playlists`](Self::channel_playlists), this also finds an
+    /// unlisted one.
     pub fn playlist(&self, channel: &str, key: &str) -> Result<Playlist> {
         let r = self.get(
             &format!("Channel/{channel}/Playlist/{key}"),
@@ -696,6 +686,8 @@ fn playlist(v: &Value) -> Playlist {
         visibility: Visibility::read(&v["Visibility"]),
         name_text: text(v, "Name_Text__"),
         links: playlists::links(&v["External"]),
+        followers: count(&v["Follows"]["Follow_Count"]),
+        followed: flag(&v["Follows"]["Followed"]),
     }
 }
 
@@ -865,7 +857,8 @@ mod live {
         };
         let videos = api.feed(&theirs, 1, None).expect("the channel's videos");
         assert!(videos.items.iter().all(|m| m.channel_id == channel.id));
-        api.playlists(&channel.id).expect("the channel's playlists");
+        api.channel_playlists(&channel.id, false, "", 1)
+            .expect("the channel's playlists");
 
         let whole = api.media(&channel.key, &first.key).expect("the media");
         assert_eq!(whole.id, first.id);
