@@ -31,6 +31,7 @@ pub use upload::{FileState, Item, Uploads, UrlStage};
 mod playback;
 #[cfg(test)]
 pub(crate) use playback::Opened;
+pub use playback::Pane;
 mod playlists;
 
 pub use playlists::{ChannelPlaylists, PlaylistDialog, PlaylistUi, Queue};
@@ -202,6 +203,9 @@ pub struct MediaPage {
     skipped: Vec<usize>,
     /// The playback's details show over the picture.
     pub stats: bool,
+    /// What the one button of a narrow controls bar has open: its menus,
+    /// or one of them.
+    pub folded: Option<Pane>,
     /// Its video isn't ready yet: the wait for it.
     preparing: manage::Preparing,
     /// The playlist it plays through, when it was opened in one.
@@ -236,6 +240,7 @@ impl MediaPage {
             preview: Default::default(),
             skipped: Vec::new(),
             stats: false,
+            folded: None,
             preparing: Default::default(),
             queue: None,
         }

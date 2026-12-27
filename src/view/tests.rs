@@ -3092,36 +3092,170 @@ fn the_speed_is_chosen_and_kept_for_the_next_video() {
     assert_eq!(media_page(&app).speed.selected(), Some(3));
 }
 
-#[test]
-fn a_narrow_window_keeps_every_control_of_the_video() {
+/// A video with two sounds, subtitles and a chapter, playing on its page
+/// in a window of `size`: all four menus on its controls.
+fn menus_app(size: Size, media: Media, length: u64) -> (App<State>, u64) {
     stipple::anim::set_reduced_motion(Some(true));
     let state = State::new(Images::new(0));
-    let mut app = crate::build(state).logical_size(Size::new(640.0, 700.0));
-    app.state_mut().open_media(media(1));
+    let mut app = crate::build(state).logical_size(size);
+    app.state_mut().open_media(media);
     let id = app.state().top().id;
-    let sounds = ["ja", "en"].map(|language| crate::hls::Sound {
+    let sounds = [
+        ("ja", ""),
+        ("en", "English, with the director's commentary"),
+    ]
+    .map(|(language, name)| crate::hls::Sound {
         url: format!("https://sample/audio/{language}.m3u8"),
         group: "audio".into(),
-        name: String::new(),
+        name: name.into(),
         language: Some(language.into()),
         default: false,
     });
-    let player = crate::player::Player::idle_with(Duration::from_secs(600), sounds.into());
+    let player = crate::player::Player::idle_with(Duration::from_secs(length), sounds.into());
     let mut opened = Opened::bare(player);
     opened.subtitles = subtitles(&["fr-FR"]);
     opened.chapters = vec![chapter("content", 0.0, "A chapter with a rather long name")];
     app.state_mut().playback_ready(id, Ok(opened));
-    shot(&mut app, "stage-narrow");
-    let window = app.accessibility_tree().expect("a tree").bounds;
-    // Every menu and the last button are within the window, the volume's
-    // slider having made room.
-    for menu in ["Audio", "Subtitles", "Speed", "Quality"] {
-        let bounds = app.find(Role::ComboBox, menu).expect(menu).bounds;
-        assert!(bounds.max_x() <= window.max_x(), "{menu}: {bounds:?}");
+    app.render_once();
+    (app, id)
+}
+
+/// The controls named are side by side in that order, none over the next,
+/// all within the video's own width.
+fn assert_side_by_side(app: &mut App<State>, controls: &[(Role, &str)]) {
+    let stage = app.find(Role::Button, "Video").expect("the picture").bounds;
+    let mut edge = stage.min_x();
+    for (role, name) in controls {
+        let bounds = match role {
+            Role::Text => app.find_text(name),
+            role => app.find(*role, name),
+        }
+        .unwrap_or_else(|| panic!("no {name}"))
+        .bounds;
+        assert!(bounds.min_x() >= edge, "{name} at {bounds:?}, after {edge}");
+        edge = bounds.max_x();
     }
-    let screen = app.find(Role::Button, "Full screen").expect("the button");
-    assert!(screen.bounds.max_x() <= window.max_x());
-    assert!(app.find(Role::Button, "Mute").is_some());
+    assert!(edge <= stage.max_x(), "{edge} past {stage:?}");
+}
+
+#[test]
+fn a_narrow_window_keeps_every_control_of_the_video() {
+    // The smallest the window gets: the video is 320 across, and its menus
+    // are behind one button.
+    let (mut app, _) = menus_app(Size::new(640.0, 420.0), media(1), 600);
+    shot(&mut app, "stage-narrowest");
+    assert_side_by_side(
+        &mut app,
+        &[
+            (Role::Button, "Pause"),
+            (Role::Text, "0:00 / 10:00"),
+            (Role::Button, "Mute"),
+            (Role::Button, "Playback settings"),
+            (Role::Button, "Full screen"),
+        ],
+    );
+    assert!(app.find(Role::ComboBox, "Audio").is_none());
+    assert!(app.find(Role::Slider, "Volume, 100%").is_none());
+
+    // The button opens them over the picture, each saying its choice.
+    assert!(app.click(Role::Button, "Playback settings"));
+    shot(&mut app, "stage-narrowest-menus");
+    let stage = app.find(Role::Button, "Video").expect("the picture").bounds;
+    for menu in [
+        "Audio: Audio 1 (ja)",
+        "Subtitles: fr-FR",
+        "Speed: 1x",
+        "Quality: Auto",
+    ] {
+        let bounds = app.find(Role::Button, menu).expect(menu).bounds;
+        assert!(stage.contains(bounds.center()), "{menu}: {bounds:?}");
+        assert!(bounds.min_x() >= stage.min_x() && bounds.max_x() <= stage.max_x());
+    }
+    // One of them shows its choices, and a choice is the menu's.
+    assert!(app.click(Role::Button, "Audio: Audio 1 (ja)"));
+    shot(&mut app, "stage-narrowest-audio");
+    assert!(app.find(Role::ListItem, "Audio 1 (ja)").is_some());
+    assert!(app.click(
+        Role::ListItem,
+        "English, with the director's commentary (en)"
+    ));
+    assert_eq!(media_page(&app).audio.selected(), Some(1));
+    assert_eq!(media_page(&app).folded, None);
+    app.render_once();
+    assert!(app.find(Role::Group, "Playback settings").is_none());
+
+    // Back from one to them all; and a press on the picture puts them
+    // away, and does no more.
+    assert!(app.click(Role::Button, "Playback settings"));
+    assert!(app.click(Role::Button, "Speed: 1x"));
+    assert!(app.click(Role::Button, "All settings"));
+    assert!(app.click(Role::Button, "Subtitles: fr-FR"));
+    assert!(app.click(Role::ListItem, "Subtitles off"));
+    assert_eq!(media_page(&app).subtitle.selected(), Some(0));
+    assert!(app.state().subtitles_off);
+    assert!(app.click(Role::Button, "Playback settings"));
+    let playing = media_page(&app).player().unwrap().video.is_playing();
+    let corner = Point::new(stage.min_x() + 20.0, stage.min_y() + 20.0);
+    assert!(app.click_at(corner));
+    assert_eq!(media_page(&app).folded, None);
+    let video = &media_page(&app).player().unwrap().video;
+    assert_eq!(video.is_playing(), playing);
+
+    // An upright video is narrower still, and a long one's time longer:
+    // the time says where it is only.
+    let upright = Media {
+        width: 1080,
+        height: 1920,
+        ..media(1)
+    };
+    let (mut app, _) = menus_app(Size::new(640.0, 420.0), upright, 5400);
+    shot(&mut app, "stage-narrowest-upright");
+    assert_side_by_side(
+        &mut app,
+        &[
+            (Role::Button, "Pause"),
+            (Role::Text, "0:00"),
+            (Role::Button, "Mute"),
+            (Role::Button, "Playback settings"),
+            (Role::Button, "Full screen"),
+        ],
+    );
+
+    // Wider, the one button leaves room for the volume's slider.
+    let (mut app, _) = menus_app(Size::new(640.0, 700.0), media(1), 600);
+    shot(&mut app, "stage-narrow");
+    assert_side_by_side(
+        &mut app,
+        &[
+            (Role::Button, "Pause"),
+            (Role::Text, "0:00 / 10:00"),
+            (Role::Button, "Mute"),
+            (Role::Slider, "Volume, 100%"),
+            (Role::Button, "Playback settings"),
+            (Role::Button, "Full screen"),
+        ],
+    );
+
+    // With room for them, the menus stand apart, and one that says more
+    // than it has room for stays within its own box.
+    let (mut app, _) = menus_app(Size::new(1280.0, 800.0), media(1), 600);
+    let id = app.state().top().id;
+    app.state_mut().pane_chosen(id, crate::app::Pane::Audio, 1);
+    shot(&mut app, "stage-menus-apart");
+    assert_side_by_side(
+        &mut app,
+        &[
+            (Role::Button, "Pause"),
+            (Role::Text, "0:00 / 10:00"),
+            (Role::Button, "Mute"),
+            (Role::ComboBox, "Audio"),
+            (Role::ComboBox, "Subtitles"),
+            (Role::ComboBox, "Speed"),
+            (Role::ComboBox, "Quality"),
+            (Role::Button, "Full screen"),
+        ],
+    );
+    assert!(app.find(Role::Button, "Playback settings").is_none());
 }
 
 #[test]

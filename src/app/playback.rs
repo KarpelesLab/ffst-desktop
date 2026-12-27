@@ -42,6 +42,18 @@ impl Opened {
     }
 }
 
+/// The menus of a video's controls, where the bar is too narrow to hold
+/// them apart and one button opens them: all of them, each saying what is
+/// chosen, or the choices of one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pane {
+    Menus,
+    Audio,
+    Subtitles,
+    Speed,
+    Quality,
+}
+
 /// What the system's media controls are told plays: the video open on the
 /// page showing.
 #[derive(Debug, Clone, PartialEq)]
@@ -801,6 +813,60 @@ impl State {
                 }
             },
         );
+    }
+
+    /// Show `pane` of the menus of page `page_id` over its picture, or
+    /// (`None`) put them away.
+    pub fn show_pane(&mut self, page_id: u64, pane: Option<Pane>) {
+        if let Some(p) = self.media_page(page_id) {
+            p.folded = pane;
+        }
+    }
+
+    /// Open the menus of page `page_id`, or put them away.
+    pub fn toggle_pane(&mut self, page_id: u64) {
+        if let Some(p) = self.media_page(page_id) {
+            p.folded = match p.folded {
+                Some(_) => None,
+                None => Some(Pane::Menus),
+            };
+        }
+    }
+
+    /// The picture of page `page_id` was pressed: that puts its menus
+    /// away when they are open, and else plays or pauses.
+    pub fn picture_pressed(&mut self, page_id: u64) {
+        match self.media_page(page_id).and_then(|p| p.folded.take()) {
+            Some(_) => {}
+            None => self.toggle_play(page_id),
+        }
+    }
+
+    /// `choice` was picked in the menu `pane` shows of page `page_id`: as
+    /// if in the menu itself, and the menus are put away.
+    pub fn pane_chosen(&mut self, page_id: u64, pane: Pane, choice: usize) {
+        let Some(p) = self.media_page(page_id) else {
+            return;
+        };
+        p.folded = None;
+        let menu = match pane {
+            Pane::Menus => return,
+            Pane::Audio => &mut p.audio,
+            Pane::Subtitles => &mut p.subtitle,
+            Pane::Speed => &mut p.speed,
+            Pane::Quality => &mut p.quality,
+        };
+        if menu.selected() == Some(choice) {
+            return;
+        }
+        menu.set_selected(Some(choice));
+        match pane {
+            Pane::Menus => {}
+            Pane::Audio => self.audio_chosen(page_id),
+            Pane::Subtitles => self.subtitle_chosen(page_id),
+            Pane::Speed => self.speed_chosen(page_id),
+            Pane::Quality => self.quality_chosen(page_id),
+        }
     }
 
     /// Show the playback's details over the picture of page `page_id`, or

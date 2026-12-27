@@ -14,7 +14,7 @@ use stipple::video::{VideoStatus, video_view};
 
 use crate::api::Media;
 use crate::api::manage::Chapter;
-use crate::app::{Hover, MediaPage, Playback, State, VIDEO};
+use crate::app::{Hover, MediaPage, Pane, Playback, State, VIDEO};
 use crate::format;
 use crate::player::{Player, RATES, rate_label};
 use crate::timeline::{self, Skip};
@@ -34,6 +34,7 @@ pub struct Icons {
     muted: Arc<Svg>,
     enlarge: Arc<Svg>,
     reduce: Arc<Svg>,
+    menus: Arc<Svg>,
 }
 
 impl Icons {
@@ -60,6 +61,8 @@ impl Icons {
             muted: icon(&(speaker + &line("M16 9.5l5 5M21 9.5l-5 5"))),
             enlarge: icon(&line("M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5")),
             reduce: icon(&line("M9 4v5H4M15 4v5h5M20 15h-5v5M4 15h5v5")),
+            // Three sliders, each with its knob.
+            menus: icon(&line("M4 7h16M4 12h16M4 17h16M15 4.5v5M8 9.5v5M16 14.5v5")),
         }
     }
 }
@@ -68,8 +71,8 @@ impl Icons {
 fn icon_button(icon: &Arc<Svg>, name: &str) -> Element {
     row(vec![svg(icon).width(22.0).height(22.0)])
         .align(Align::Center, Align::Center)
-        .width(36.0)
-        .height(36.0)
+        .width(BUTTON)
+        .height(BUTTON)
         .radius(8.0)
         .role(Role::Button)
         .a11y_label(name)
@@ -146,7 +149,7 @@ pub fn stage(
         picture = picture
             .key(VIDEO)
             .a11y_label("Video")
-            .on_tap(cx, move |s: &mut State| s.toggle_play(page_id))
+            .on_tap(cx, move |s: &mut State| s.picture_pressed(page_id))
             .context_menu(
                 cx,
                 Menu::new("").item(
@@ -180,14 +183,27 @@ pub fn stage(
     if let Some(skip) = state.skip_offered(page_id) {
         layers.push(skip_button(cx, page_id, skip));
     }
+    // The menus there are, and how the bar holds them: where it has no
+    // room for them apart, the one button's are over the picture's corner.
+    let width = size.unwrap_or(cx.window_size()).width;
+    let menus = player.map(|player| menus(page, player));
+    let menus = menus.unwrap_or_default();
+    let fit = fit(
+        width - 2.0 * cx.theme().spacing.sm,
+        cx.theme().spacing.sm,
+        time_width(player),
+        &menus.iter().map(|menu| menu.width).collect::<Vec<_>>(),
+    );
+    if let Some(shown) = page.folded.filter(|_| !fit.apart && player.is_some()) {
+        layers.push(pane(cx, page_id, &menus, shown, picture_height));
+    }
     let picture = match size {
         Some(_) => Element::layers(layers).height(picture_height),
         None => Element::layers(layers).grow(1.0),
     };
 
-    let width = size.unwrap_or(cx.window_size()).width;
     let bar = match player {
-        Some(player) => controls(state, cx, page_id, page, player, width),
+        Some(player) => controls(state, cx, page_id, page, player, menus, fit),
         None => Element::boxed(BoxStyle::filled(BAR_COLOR)).height(BAR),
     };
     match size {
@@ -283,34 +299,254 @@ fn fraction(at: Duration, length: Duration) -> f64 {
     }
 }
 
-/// The width of the volume's slider.
+/// The width of the volume's slider, and of a button of the bar.
 const VOLUME: f64 = 84.0;
+const BUTTON: f64 = 36.0;
+
+/// How the controls share a bar: see [`fit`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Fit {
+    /// The volume's slider is there (its button and the keys do without),
+    /// and the chapter's name.
+    slider: bool,
+    /// The menus stand apart, each as wide as it would like; else one
+    /// button opens them all.
+    apart: bool,
+    /// The time says how long the video is, after where it is.
+    length: bool,
+}
 
 /// How the controls share a bar with `room` across, its parts `gap`
-/// apart: whether the volume's slider is there (its button and the keys
-/// do without), and how wide each of the menus is, which would like to be
-/// `menus` wide. A bar too narrow for all loses the slider first, then
-/// its menus narrow together, down to what still shows a choice.
-fn fit(room: f64, gap: f64, menus: &[f64]) -> (bool, Vec<f64>) {
-    /// The buttons (play, sound, whole screen) and the time.
-    const FIXED: f64 = 3.0 * 36.0 + 100.0;
-    const NARROWEST: f64 = 64.0;
+/// apart, whose time is `time` wide and whose menus would like to be
+/// `menus` wide. A bar too narrow for all loses the slider first; then its
+/// menus fold into one button (a menu can't be narrower than what it
+/// says), which may leave room for the slider again; and the narrowest
+/// says only where the video is, not how long.
+fn fit(room: f64, gap: f64, time: f64, menus: &[f64]) -> Fit {
+    // The buttons (play, sound, whole screen) and the time.
+    let fixed = 3.0 * BUTTON + time;
     // (The gaps: between the fixed parts, the space that pushes the rest
     // to the right, and each menu.)
-    let gaps = gap * (4.0 + menus.len() as f64);
+    let left = room - fixed - gap * (4.0 + menus.len() as f64);
     let wanted: f64 = menus.iter().sum();
-    let left = room - FIXED - gaps;
-    if wanted + VOLUME + gap <= left {
-        return (true, menus.to_vec());
+    if wanted <= left {
+        return Fit {
+            slider: wanted + VOLUME + gap <= left,
+            apart: true,
+            length: true,
+        };
     }
-    if wanted <= left || wanted <= 0.0 {
-        return (false, menus.to_vec());
+    let left = room - fixed - BUTTON - gap * 5.0;
+    Fit {
+        slider: VOLUME + gap <= left,
+        apart: false,
+        length: left >= 0.0,
     }
-    let scale = (left / wanted).max(0.0);
-    (
-        false,
-        menus.iter().map(|w| (w * scale).max(NARROWEST)).collect(),
-    )
+}
+
+/// About how wide the time of `player`'s video is on the bar, where it is
+/// and how long: the bar is shared out before anything is laid out.
+fn time_width(player: Option<&Player>) -> f64 {
+    let length = player.and_then(|player| player.video.duration());
+    let length = format::duration(length.unwrap_or_default().as_secs_f64());
+    // (Twice its length and what stands between, in digits of the
+    // caption's size.)
+    (2 * length.chars().count() + 3) as f64 * 7.0
+}
+
+/// One of the menus of the controls: which, what it is called, its
+/// choices and the one chosen, and how wide it would like to be on the bar.
+struct Choices {
+    pane: Pane,
+    name: &'static str,
+    choices: Vec<String>,
+    chosen: Option<usize>,
+    width: f64,
+}
+
+impl Choices {
+    /// What is chosen, as the menu says it.
+    fn said(&self) -> &str {
+        let chosen = self.chosen.and_then(|i| self.choices.get(i));
+        chosen.map_or("\u{2014}", String::as_str)
+    }
+}
+
+/// The menus `page`'s video has: its sounds where the stream has several,
+/// its subtitles where the media has some, the speed and the quality.
+fn menus(page: &MediaPage, player: &Player) -> Vec<Choices> {
+    let mut menus = Vec::new();
+    let sounds = player.sounds();
+    if sounds.len() > 1 {
+        menus.push(Choices {
+            pane: Pane::Audio,
+            name: "Audio",
+            choices: sounds
+                .iter()
+                .enumerate()
+                .map(|(place, sound)| sound.label(place))
+                .collect(),
+            chosen: page.audio.selected(),
+            width: 150.0,
+        });
+    }
+    if !page.subtitles.is_empty() {
+        menus.push(Choices {
+            pane: Pane::Subtitles,
+            name: "Subtitles",
+            choices: std::iter::once("Subtitles off".to_owned())
+                .chain(page.subtitles.iter().map(|track| track.label()))
+                .collect(),
+            chosen: page.subtitle.selected(),
+            width: 150.0,
+        });
+    }
+    menus.push(Choices {
+        pane: Pane::Speed,
+        name: "Speed",
+        choices: RATES.iter().map(|rate| rate_label(*rate)).collect(),
+        chosen: page.speed.selected(),
+        width: 92.0,
+    });
+    // "Auto" says what it settled on.
+    let renditions = player.renditions();
+    let auto = match (page.quality.selected(), player.playing()) {
+        (Some(0) | None, Some(i)) => format!("Auto ({})", renditions[i]),
+        _ => "Auto".to_owned(),
+    };
+    menus.push(Choices {
+        pane: Pane::Quality,
+        name: "Quality",
+        choices: std::iter::once(auto).chain(renditions).collect(),
+        chosen: page.quality.selected(),
+        width: 176.0,
+    });
+    menus
+}
+
+/// A menu of the bar, `width` wide. Stipple's select neither shortens nor
+/// clips what it says when that is wider than it is (a long name of a
+/// sound or of subtitles would run over the controls beside it): it is
+/// clipped, under a face of its own look that says the same, shortened.
+fn menu(cx: &mut Cx<State>, page_id: u64, page: &MediaPage, menu: &Choices) -> Element {
+    let theme = *cx.theme();
+    let choices = &menu.choices;
+    let select = match menu.pane {
+        Pane::Audio => select(cx, choices, &page.audio, |s: &mut State| s.audio_menu())
+            .on_change(cx, move |s: &mut State| s.audio_chosen(page_id)),
+        Pane::Subtitles => select(cx, choices, &page.subtitle, |s: &mut State| {
+            s.subtitle_menu()
+        })
+        .on_change(cx, move |s: &mut State| s.subtitle_chosen(page_id)),
+        Pane::Speed => select(cx, choices, &page.speed, |s: &mut State| s.speed_menu())
+            .on_change(cx, move |s: &mut State| s.speed_chosen(page_id)),
+        Pane::Quality | Pane::Menus => {
+            select(cx, choices, &page.quality, |s: &mut State| s.quality_menu())
+                .on_change(cx, move |s: &mut State| s.quality_chosen(page_id))
+        }
+    }
+    .a11y_label(menu.name);
+    let palette = theme.palette;
+    let face = row(vec![
+        Element::text(menu.said(), theme.typography.body, palette.text)
+            .ellipsis(Ellipsis::End)
+            .shrink(1.0),
+        spacer(),
+        Element::text("\u{25BE}", theme.typography.body, palette.text_muted),
+    ])
+    .fill(palette.surface)
+    .border(palette.border, 1.0)
+    .radius(theme.radius)
+    .padding(Insets::symmetric(theme.spacing.md, theme.spacing.sm))
+    .gap(theme.spacing.sm)
+    // (The pointer is the select's, through it.)
+    .hit_through();
+    Element::layers(vec![select.width(menu.width).clip(), face]).width(menu.width)
+}
+
+/// The menus of a bar too narrow to hold them, over the picture's corner:
+/// each with what is chosen in it, or (`shown`) the choices of one. No
+/// higher than the picture (`height`): a long list scrolls.
+fn pane(cx: &mut Cx<State>, page_id: u64, menus: &[Choices], shown: Pane, height: f64) -> Element {
+    const ROW: f64 = 30.0;
+    let theme = *cx.theme();
+    let margin = theme.spacing.sm;
+    let text = |text: &str, color: Color| Element::text(text, theme.typography.body, color);
+    let line = |parts: Vec<Element>| {
+        row(parts)
+            .gap(theme.spacing.sm)
+            .align(Align::Start, Align::Center)
+            .height(ROW)
+            .padding(Insets::symmetric(theme.spacing.md, 0.0))
+            .radius(6.0)
+            .cursor(CursorIcon::Pointer)
+            .hovered(|el| el.fill(Color::rgba(255, 255, 255, 36)))
+    };
+    let quiet = Color::rgba(255, 255, 255, 170);
+    let rows: Vec<Element> = match menus.iter().find(|menu| menu.pane == shown) {
+        // One menu: the way back to them all, and its choices.
+        Some(menu) => {
+            let back = line(vec![
+                text("\u{2039}", quiet),
+                text(menu.name, Color::WHITE).bold(),
+            ])
+            .role(Role::Button)
+            .a11y_label("All settings")
+            .on_tap(cx, move |s: &mut State| {
+                s.show_pane(page_id, Some(Pane::Menus))
+            });
+            let pane = menu.pane;
+            let choices = menu.choices.iter().enumerate().map(|(i, choice)| {
+                let mark = match menu.chosen == Some(i) {
+                    true => "\u{2713}",
+                    false => "",
+                };
+                line(vec![
+                    text(mark, Color::WHITE).width(14.0),
+                    text(choice, Color::WHITE)
+                        .ellipsis(Ellipsis::End)
+                        .shrink(1.0),
+                ])
+                .role(Role::ListItem)
+                .a11y_label(choice.clone())
+                .selected(menu.chosen == Some(i))
+                .on_tap(cx, move |s: &mut State| s.pane_chosen(page_id, pane, i))
+            });
+            std::iter::once(back)
+                .chain(choices.collect::<Vec<_>>())
+                .collect()
+        }
+        // All of them, each with what it says.
+        None => menus
+            .iter()
+            .map(|menu| {
+                let pane = menu.pane;
+                line(vec![
+                    text(menu.name, Color::WHITE),
+                    spacer(),
+                    text(menu.said(), quiet).ellipsis(Ellipsis::End).shrink(1.0),
+                    text("\u{203A}", quiet),
+                ])
+                .role(Role::Button)
+                .a11y_label(format!("{}: {}", menu.name, menu.said()))
+                .on_tap(cx, move |s: &mut State| s.show_pane(page_id, Some(pane)))
+            })
+            .collect(),
+    };
+    let panel = scroll(cx)
+        .children(vec![column(rows).padding(Insets::uniform(4.0))])
+        .width(232.0)
+        .max_height((height - 2.0 * margin).max(ROW))
+        .fill(Color::rgba(16, 16, 20, 240))
+        .radius(8.0)
+        .clip()
+        // (A click on it isn't one on the picture under it.)
+        .on_tap(cx, |_: &mut State| {})
+        .role(Role::Group)
+        .a11y_label("Playback settings");
+    column(vec![row(vec![spacer(), panel])])
+        .align(Align::End, Align::Stretch)
+        .padding(Insets::uniform(margin))
 }
 
 /// What is under the picture: the seek bar, and under it play, where it
@@ -322,7 +558,8 @@ fn controls(
     page_id: u64,
     page: &MediaPage,
     player: &Player,
-    width: f64,
+    menus: Vec<Choices>,
+    fit: Fit,
 ) -> Element {
     let theme = *cx.theme();
     let icons = &state.icons;
@@ -341,15 +578,15 @@ fn controls(
     }
     .on_tap(cx, move |s: &mut State| s.toggle_play(page_id));
 
-    let time = Element::text(
-        format!(
+    let time = match fit.length {
+        true => format!(
             "{} / {}",
             format::duration(at),
             format::duration(length.as_secs_f64())
         ),
-        theme.typography.caption,
-        Color::WHITE,
-    );
+        false => format::duration(at),
+    };
+    let time = Element::text(time, theme.typography.caption, Color::WHITE);
     // The chapter it is in, after the time.
     let chapter = timeline::current(&page.chapters, at).map(|i| {
         Element::text(
@@ -373,49 +610,6 @@ fn controls(
         .width(VOLUME)
         .a11y_label(format!("Volume, {}%", (volume * 100.0).round()));
 
-    // "Auto" says what it settled on.
-    let renditions = player.renditions();
-    let auto = match (page.quality.selected(), player.playing()) {
-        (Some(0) | None, Some(i)) => format!("Auto ({})", renditions[i]),
-        _ => "Auto".to_owned(),
-    };
-    let choices: Vec<String> = std::iter::once(auto).chain(renditions).collect();
-    let quality = select(cx, &choices, &page.quality, |s: &mut State| {
-        s.quality_menu()
-    })
-    .on_change(cx, move |s: &mut State| s.quality_chosen(page_id))
-    .a11y_label("Quality");
-
-    let speeds: Vec<String> = RATES.iter().map(|rate| rate_label(*rate)).collect();
-    let speed = select(cx, &speeds, &page.speed, |s: &mut State| s.speed_menu())
-        .on_change(cx, move |s: &mut State| s.speed_chosen(page_id))
-        .a11y_label("Speed");
-
-    // Only where the stream has several.
-    let sounds = player.sounds();
-    let audio = (sounds.len() > 1).then(|| {
-        let choices: Vec<String> = sounds
-            .iter()
-            .enumerate()
-            .map(|(place, sound)| sound.label(place))
-            .collect();
-        select(cx, &choices, &page.audio, |s: &mut State| s.audio_menu())
-            .on_change(cx, move |s: &mut State| s.audio_chosen(page_id))
-            .a11y_label("Audio")
-    });
-
-    // Only where the media has some.
-    let subtitles = (!page.subtitles.is_empty()).then(|| {
-        let choices: Vec<String> = std::iter::once("Subtitles off".to_owned())
-            .chain(page.subtitles.iter().map(|track| track.label()))
-            .collect();
-        select(cx, &choices, &page.subtitle, |s: &mut State| {
-            s.subtitle_menu()
-        })
-        .on_change(cx, move |s: &mut State| s.subtitle_chosen(page_id))
-        .a11y_label("Subtitles")
-    });
-
     let screen = if state.fullscreen {
         icon_button(&icons.reduce, "Leave full screen")
     } else {
@@ -423,30 +617,23 @@ fn controls(
     }
     .on_tap(cx, State::toggle_fullscreen);
 
-    // The menus there are, each as wide as the bar has room for.
-    let menus: Vec<(Element, f64)> = [
-        audio.map(|menu| (menu, 150.0)),
-        subtitles.map(|menu| (menu, 150.0)),
-        Some((speed, 92.0)),
-        Some((quality, 176.0)),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    let wanted: Vec<f64> = menus.iter().map(|(_, width)| *width).collect();
-    let room = width - 2.0 * theme.spacing.sm;
-    let (slider, widths) = fit(room, theme.spacing.sm, &wanted);
     let mut parts = vec![play, time];
     // (A bar that narrow has no room to name the chapter either.)
-    parts.extend(chapter.filter(|_| slider));
+    parts.extend(chapter.filter(|_| fit.slider));
     parts.extend([spacer(), sound]);
-    parts.extend(slider.then_some(volume));
-    parts.extend(
-        menus
-            .into_iter()
-            .zip(widths)
-            .map(|((menu, _), width)| menu.width(width)),
-    );
+    parts.extend(fit.slider.then_some(volume));
+    match fit.apart {
+        true => {
+            for choices in &menus {
+                parts.push(menu(cx, page_id, page, choices));
+            }
+        }
+        // One button for them all: see `pane`.
+        false => parts.push(
+            icon_button(&icons.menus, "Playback settings")
+                .on_tap(cx, move |s: &mut State| s.toggle_pane(page_id)),
+        ),
+    }
     parts.push(screen);
     let buttons = row(parts)
         .gap(theme.spacing.sm)
@@ -621,29 +808,43 @@ fn seek_bar(
 
 #[cfg(test)]
 mod tests {
-    use super::fit;
+    use super::{Fit, fit};
 
     /// The menus of a video with several sounds and subtitles: sound,
     /// subtitles, speed, quality.
     const ALL: [f64; 4] = [150.0, 150.0, 92.0, 176.0];
+    /// The time of a video of some minutes.
+    const TIME: f64 = 100.0;
 
     #[test]
     fn the_controls_fit_the_bar_they_are_given() {
+        let all = |slider| Fit {
+            slider,
+            apart: true,
+            length: true,
+        };
+        let folded = |slider, length| Fit {
+            slider,
+            apart: false,
+            length,
+        };
         // Room for everything.
-        assert_eq!(fit(1064.0, 8.0, &ALL), (true, ALL.to_vec()));
+        assert_eq!(fit(1064.0, 8.0, TIME, &ALL), all(true));
         // Not for the volume's slider.
-        assert_eq!(fit(860.0, 8.0, &ALL), (false, ALL.to_vec()));
-        // Nor for the menus as they would be: they narrow together, and
-        // fill what there is.
-        let (slider, widths) = fit(582.0, 8.0, &ALL);
-        assert!(!slider);
-        assert!(widths.iter().zip(ALL).all(|(w, wanted)| *w < wanted));
-        let taken: f64 = widths.iter().sum::<f64>() + 208.0 + 8.0 * 8.0;
-        assert!(taken <= 582.0 + 20.0, "{widths:?}");
-        // But not to nothing.
-        assert!(fit(200.0, 8.0, &ALL).1.iter().all(|w| *w == 64.0));
+        assert_eq!(fit(860.0, 8.0, TIME, &ALL), all(false));
+        // Nor for the menus as they would be: one button opens them, and
+        // the slider has its room again.
+        assert_eq!(fit(839.0, 8.0, TIME, &ALL), folded(true, true));
+        // Then not.
+        assert_eq!(fit(370.0, 8.0, TIME, &ALL), folded(false, true));
+        // The narrowest a video is shown, in a window of the smallest
+        // size: every button is there, and where the video is.
+        assert_eq!(fit(304.0, 8.0, TIME, &ALL), folded(false, true));
+        assert_eq!(fit(264.0, 8.0, TIME, &ALL), folded(false, false));
+        // A long video's time takes more.
+        assert_eq!(fit(304.0, 8.0, 130.0, &ALL), folded(false, false));
         // The usual two (speed, quality) keep the slider in a narrow bar.
-        assert_eq!(fit(582.0, 8.0, &ALL[2..]), (false, ALL[2..].to_vec()));
-        assert_eq!(fit(640.0, 8.0, &ALL[2..]), (true, ALL[2..].to_vec()));
+        assert_eq!(fit(582.0, 8.0, TIME, &ALL[2..]), all(false));
+        assert_eq!(fit(640.0, 8.0, TIME, &ALL[2..]), all(true));
     }
 }
