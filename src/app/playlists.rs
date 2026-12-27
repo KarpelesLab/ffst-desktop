@@ -14,6 +14,7 @@ use stipple::widgets::ScrollAlign;
 
 use super::{Loadable, MediaPage, Page, PageKind, PlaylistPage, State};
 use crate::api::playlists as calls;
+use crate::api::playlists::Followed;
 use crate::api::{self, Channel, Media, PROVIDERS, Playlist, PlaylistItem, Visibility};
 
 /// The playlist a media page plays through.
@@ -453,6 +454,18 @@ impl Rename {
     }
 }
 
+/// Have a copy of a playlist say the user follows it, or doesn't, and
+/// count them among those who do.
+fn set_followed(playlist: &mut Playlist, followed: bool) {
+    if playlist.followed != followed {
+        playlist.followed = followed;
+        playlist.followers = match followed {
+            true => playlist.followers + 1,
+            false => playlist.followers.saturating_sub(1),
+        };
+    }
+}
+
 /// Number the items again, from 1, as the platform will have.
 fn renumber(items: &mut [PlaylistItem]) {
     for (i, item) in items.iter_mut().enumerate() {
@@ -474,19 +487,6 @@ impl PlaylistPage {
         };
         page.show_visibility();
         page
-    }
-
-    /// Show the playlist as followed by the user, or not, and count them
-    /// among those who do.
-    fn set_followed(&mut self, followed: bool) {
-        let playlist = &mut self.playlist;
-        if playlist.followed != followed {
-            playlist.followed = followed;
-            playlist.followers = match followed {
-                true => playlist.followers + 1,
-                false => playlist.followers.saturating_sub(1),
-            };
-        }
     }
 
     /// The visibility menu says what the playlist is.
@@ -812,32 +812,82 @@ impl State {
         let Some(p) = self.playlist_page(page_id).filter(|p| p.described) else {
             return;
         };
-        let follow = !p.playlist.followed;
-        p.set_followed(follow);
-        // (By their ids: the page may have been opened by their keys.)
-        let (channel, id) = (p.playlist.channel_id.clone(), p.playlist.id.clone());
+        let (playlist, channel_name) = (p.playlist.clone(), p.channel_name.clone());
+        self.follow_playlist(Followed {
+            playlist,
+            channel_name,
+        });
+    }
+
+    /// The same from the watchlist of page `page_id`, for the playlist
+    /// `playlist_id` it lists: out of it, or back in.
+    pub fn toggle_watchlist(&mut self, page_id: u64, playlist_id: &str) {
+        let Some(PageKind::Following(p)) = self.page_mut(page_id).map(|p| &p.kind) else {
+            return;
+        };
+        let listed = p.playlists.ready().into_iter().flatten();
+        if let Some(entry) = listed.into_iter().find(|f| f.playlist.id == playlist_id) {
+            let entry = entry.clone();
+            self.follow_playlist(entry);
+        }
+    }
+
+    /// Follow the playlist `entry` is a copy of, or stop, whichever it
+    /// doesn't say: shown at once, then asked of the platform.
+    fn follow_playlist(&mut self, entry: Followed) {
+        let follow = !entry.playlist.followed;
+        // (By their ids: a page may have been opened by their keys.)
+        let (channel, id) = (entry.playlist.channel_id.clone(), entry.playlist.id.clone());
+        self.show_followed(&id, follow, Some(entry));
+        let asked = id.clone();
         self.run(
-            move |api| api.send(calls::follow(&channel, &id, follow)),
-            move |s, result| s.playlist_followed(page_id, follow, result.map(|_| ())),
+            move |api| api.send(calls::follow(&channel, &asked, follow)),
+            move |s, result| s.playlist_followed(&id, follow, result.map(|_| ())),
         );
     }
 
+    /// Every copy of the playlist `playlist_id` the open pages hold says
+    /// the user follows it, or doesn't: its own pages, and the watchlists,
+    /// which take `entry` in when they didn't list it.
+    fn show_followed(&mut self, playlist_id: &str, follow: bool, entry: Option<Followed>) {
+        for page in &mut self.pages {
+            match &mut page.kind {
+                PageKind::Playlist(p) if p.playlist.id == playlist_id => {
+                    set_followed(&mut p.playlist, follow);
+                }
+                PageKind::Following(p) => {
+                    let Some(listed) = p.playlists.ready_mut() else {
+                        continue;
+                    };
+                    match listed.iter_mut().find(|f| f.playlist.id == playlist_id) {
+                        Some(listed) => set_followed(&mut listed.playlist, follow),
+                        None if follow => {
+                            let mut entry = entry.clone();
+                            if let Some(entry) = &mut entry {
+                                set_followed(&mut entry.playlist, true);
+                            }
+                            listed.splice(0..0, entry);
+                        }
+                        None => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// The platform was asked to follow the playlist (or to stop): it
-    /// didn't, and the page says what still is.
+    /// didn't, and the pages say what still is.
     pub(crate) fn playlist_followed(
         &mut self,
-        page_id: u64,
+        playlist_id: &str,
         follow: bool,
         result: api::Result<()>,
     ) {
         let Err(e) = result else {
             return;
         };
-        if let Some(p) = self.playlist_page(page_id)
-            && p.playlist.followed == follow
-        {
-            p.set_followed(!follow);
-        }
+        self.show_followed(playlist_id, !follow, None);
         self.toast(e.message, ToastKind::Error);
     }
 
@@ -1048,8 +1098,17 @@ impl State {
         let Some(p) = self.playlist_page(page_id) else {
             return;
         };
-        p.playlist.name = name;
-        let channel = p.playlist.channel_id.clone();
+        p.playlist.name = name.clone();
+        let (id, channel) = (p.playlist.id.clone(), p.playlist.channel_id.clone());
+        // The watchlists that have it call it so too.
+        for page in &mut self.pages {
+            if let PageKind::Following(p) = &mut page.kind {
+                let listed = p.playlists.ready_mut().into_iter().flatten();
+                for entry in listed.filter(|f| f.playlist.id == id) {
+                    entry.playlist.name = name.clone();
+                }
+            }
+        }
         self.playlists_changed(Some(&channel));
         self.load_playlist(page_id);
     }
@@ -2153,13 +2212,79 @@ mod tests {
         };
         s.toggle_playlist_follow(id);
         assert_eq!(followed(&s), (true, 1));
-        s.playlist_followed(id, true, Ok(()));
+        s.playlist_followed("chpls-1", true, Ok(()));
         assert_eq!(followed(&s), (true, 1));
         s.toggle_playlist_follow(id);
         assert_eq!(followed(&s), (false, 0));
-        s.playlist_followed(id, false, Err(api::Error::new("No.")));
+        s.playlist_followed("chpls-1", false, Err(api::Error::new("No.")));
         assert_eq!(followed(&s), (true, 1));
         assert_eq!(s.toasts.len(), 2);
+    }
+
+    #[test]
+    fn the_watchlist_follows_what_is_followed_elsewhere() {
+        let mut s = state();
+        s.account = super::super::Account::SignedIn {
+            user: None,
+            kept: crate::auth::Kept::SessionOnly,
+        };
+        s.open_following();
+        let following = s.top().id;
+        let other = Followed {
+            playlist: Playlist {
+                id: "chpls-2".into(),
+                channel_id: "chan-2".into(),
+                name: "Another".into(),
+                followers: 7,
+                followed: true,
+                ..Playlist::default()
+            },
+            channel_name: "Elsewhere".into(),
+        };
+        s.watchlist_loaded(following, Ok(vec![other]));
+        let listed = |s: &State| -> Vec<(String, bool, u64)> {
+            let Some(PageKind::Following(p)) = s.pages.get(1).map(|p| &p.kind) else {
+                panic!("no watchlist");
+            };
+            let listed = p.playlists.ready().unwrap().iter();
+            listed
+                .map(|f| {
+                    let p = &f.playlist;
+                    (
+                        format!("{} of {}", p.name, f.channel_name),
+                        p.followed,
+                        p.followers,
+                    )
+                })
+                .collect()
+        };
+
+        // A playlist followed from its page is in the list under it, first.
+        let id = open(&mut s);
+        s.toggle_playlist_follow(id);
+        assert_eq!(
+            listed(&s),
+            [
+                ("A Series of Sample".to_owned(), true, 1),
+                ("Another of Elsewhere".to_owned(), true, 7)
+            ]
+        );
+        // Refused, it says so there too; taken back, it isn't listed twice.
+        s.playlist_followed("chpls-1", true, Err(api::Error::new("No.")));
+        assert!(!listed(&s)[0].1);
+        s.toggle_playlist_follow(id);
+        assert_eq!(listed(&s).len(), 2);
+        assert_eq!(listed(&s)[0], ("A Series of Sample".to_owned(), true, 1));
+
+        // Taken out from the watchlist itself, its page says so; it stays
+        // listed, with the way back.
+        s.toggle_watchlist(following, "chpls-1");
+        assert_eq!(listed(&s)[0], ("A Series of Sample".to_owned(), false, 0));
+        assert!(!s.playlist_of(id).unwrap().playlist.followed);
+        s.toggle_watchlist(following, "chpls-2");
+        assert_eq!(listed(&s)[1], ("Another of Elsewhere".to_owned(), false, 6));
+        s.playlist_followed("chpls-2", false, Err(api::Error::new("No.")));
+        assert_eq!(listed(&s)[1], ("Another of Elsewhere".to_owned(), true, 7));
     }
 
     /// The playlists page `id` lists, by their names.

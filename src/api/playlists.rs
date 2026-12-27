@@ -290,6 +290,36 @@ fn listed(channel_id: &str, all: bool, search: &str, page: u32) -> Value {
     params
 }
 
+/// What the user's watchlist is asked for with, as the site asks: the
+/// playlists they follow, each with its channel.
+fn watchlist() -> Value {
+    json!({ "Followed": true, "_expand": "/Channel", "image_variation": [COVER] })
+}
+
+/// A playlist the user keeps in their watchlist, and whose it is.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Followed {
+    pub playlist: Playlist,
+    /// Its channel's name (its key, where it has none).
+    pub channel_name: String,
+}
+
+fn followed(v: &Value) -> Followed {
+    let channel = &v["Channel"];
+    let channel_name = [text(channel, "Name"), text(channel, "Key")]
+        .into_iter()
+        .find(|name| !name.is_empty())
+        .unwrap_or_default();
+    Followed {
+        // (Listed because it is followed, whatever else the answer says.)
+        playlist: Playlist {
+            followed: true,
+            ..playlist(v)
+        },
+        channel_name,
+    }
+}
+
 /// Put a media at the end of a playlist.
 pub fn add_item(playlist_id: &str, media_id: &str) -> Call {
     call(
@@ -381,6 +411,12 @@ impl Api {
         let r = self.get("Channel/Playlist", listed(channel_id, all, search, page))?;
         let items = r.data.as_ref().and_then(Value::as_array);
         Ok(page_of(&r, items.map(Vec::as_slice), playlist))
+    }
+
+    /// The user's watchlist: the playlists they follow.
+    pub fn followed_playlists(&self) -> Result<Vec<Followed>> {
+        let r = self.get("Channel/Playlist", watchlist())?;
+        Ok(list(r.data.as_ref(), followed))
     }
 
     /// Every playlist of a channel, as its owner sees them: the unlisted
@@ -518,6 +554,33 @@ mod tests {
         let p = playlist(&json!({"Key": "k", "Visibility": "secret"}));
         assert_eq!(p.visibility, None);
         assert!(p.links.is_empty());
+    }
+
+    /// A playlist of `Channel/Playlist` asked for with [`watchlist`].
+    #[test]
+    fn a_watchlist_names_each_playlists_channel() {
+        assert_eq!(
+            watchlist().to_string(),
+            r#"{"Followed":true,"_expand":"/Channel","image_variation":["scale_crop=160x240&format=webp&quality=80&alias=thumb"]}"#
+        );
+        let f = followed(&json!({
+            "Channel_Playlist__": "chpls-1", "Channel__": "chan-1", "Key": "U2Mcee",
+            "Name": "A Series", "Items": 24, "Image": {"thumb": "https://x/thumb"},
+            "Follows": {"Follow_Count": 3, "Followed": true},
+            "Channel": {"Channel__": "chan-1", "Key": "DotKino", "Name": "Dot Kino"},
+        }));
+        assert_eq!(f.channel_name, "Dot Kino");
+        let p = &f.playlist;
+        assert_eq!(
+            (p.id.as_str(), p.channel_id.as_str()),
+            ("chpls-1", "chan-1")
+        );
+        assert_eq!((p.items, p.followers, p.followed), (24, 3, true));
+        assert_eq!(p.cover.as_deref(), Some("https://x/thumb"));
+        // A channel without a name goes by its key.
+        let f = followed(&json!({"Key": "k", "Channel": {"Key": "DotKino"}}));
+        assert_eq!(f.channel_name, "DotKino");
+        assert!(f.playlist.followed);
     }
 
     #[test]

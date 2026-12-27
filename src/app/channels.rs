@@ -462,6 +462,12 @@ impl State {
                 PageKind::Playlist(p) if p.playlist.channel_id == channel_id => {
                     p.channel_name = name.to_owned();
                 }
+                PageKind::Following(p) => {
+                    let listed = p.playlists.ready_mut().into_iter().flatten();
+                    for entry in listed.filter(|f| f.playlist.channel_id == channel_id) {
+                        entry.channel_name = name.to_owned();
+                    }
+                }
                 PageKind::Media(p) => {
                     if let Some(queue) = &mut p.queue
                         && queue.playlist.channel_id == channel_id

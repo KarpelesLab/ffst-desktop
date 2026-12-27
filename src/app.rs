@@ -297,9 +297,32 @@ pub struct PlaylistPage {
     loads: u64,
 }
 
+/// What the page of what the user follows lists, as the site has them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FollowingTab {
+    /// The playlists they follow.
+    Watchlist,
+    Channels,
+}
+
+impl FollowingTab {
+    pub const ALL: [FollowingTab; 2] = [FollowingTab::Watchlist, FollowingTab::Channels];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FollowingTab::Watchlist => "Watchlist",
+            FollowingTab::Channels => "Channels",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct FollowingPage {
+    pub tab: FollowingTab,
     pub channels: Loadable<Vec<Channel>>,
+    /// Those they stopped following stay until the page is read again,
+    /// each with the way back, as the channels do.
+    pub playlists: Loadable<Vec<api::playlists::Followed>>,
 }
 
 // A handful of these exist at a time, each built once: not worth boxing.
@@ -718,7 +741,9 @@ impl State {
             return;
         }
         let id = self.push(PageKind::Following(FollowingPage {
+            tab: FollowingTab::Watchlist,
             channels: Loadable::Loading,
+            playlists: Loadable::Loading,
         }));
         self.load_following(id);
     }
@@ -838,6 +863,7 @@ impl State {
             }
             PageKind::Following(p) => {
                 p.channels = Loadable::Loading;
+                p.playlists = Loadable::Loading;
                 self.load_following(page_id);
             }
             PageKind::Mine(_) => self.refresh_mine(),
@@ -997,6 +1023,25 @@ impl State {
                 }
             },
         );
+        self.run(Api::followed_playlists, move |s, result| {
+            s.watchlist_loaded(page_id, result)
+        });
+    }
+
+    pub(crate) fn watchlist_loaded(
+        &mut self,
+        page_id: u64,
+        result: api::Result<Vec<api::playlists::Followed>>,
+    ) {
+        if let Some(PageKind::Following(p)) = self.page_mut(page_id).map(|p| &mut p.kind) {
+            p.playlists = result.into();
+        }
+    }
+
+    pub fn set_following_tab(&mut self, page_id: u64, tab: FollowingTab) {
+        if let Some(PageKind::Following(p)) = self.page_mut(page_id).map(|p| &mut p.kind) {
+            p.tab = tab;
+        }
     }
 
     /// Whether the channel with this id or key is one of the signed-in
@@ -1067,6 +1112,8 @@ impl State {
                     self.load_channel(id);
                 }
                 PageKind::Following(_) => self.load_following(id),
+                // Whether it is in their watchlist.
+                PageKind::Playlist(_) => self.load_playlist(id),
                 PageKind::Feed(p) if lists => {
                     p.videos.start_over();
                     self.load_videos(id);

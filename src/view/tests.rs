@@ -1687,6 +1687,73 @@ fn playing(app: &App<State>) -> (String, Option<usize>) {
 }
 
 #[test]
+fn the_following_page_lists_the_watchlist_and_the_channels() {
+    use crate::api::playlists::Followed;
+    let mut app = app();
+    own(&mut app);
+    app.state_mut().open_following();
+    let id = app.state().top().id;
+    let other = Followed {
+        playlist: Playlist {
+            id: "chpls-2".into(),
+            channel_id: "chan-2".into(),
+            name: "Evenings".into(),
+            items: 1,
+            followed: true,
+            ..Playlist::default()
+        },
+        channel_name: "Elsewhere".into(),
+    };
+    app.state_mut().watchlist_loaded(id, Ok(vec![other]));
+    shot(&mut app, "following-watchlist");
+    assert!(app.find(Role::Button, "Playlist Evenings").is_some());
+    assert!(app.find(Role::Button, "Playlist Mornings").is_none());
+
+    // A playlist added to the watchlist from its own page is there too.
+    open_playlist(&mut app);
+    assert!(app.click(Role::Button, "Add to watchlist"));
+    assert!(app.click(Role::Button, "Back"));
+    app.render_once();
+    assert!(app.find(Role::Button, "Playlist Mornings").is_some());
+    shot(&mut app, "following-watchlist-added");
+
+    // Taken out here, it says so, and can be put back.
+    assert!(app.click(Role::Button, "Remove Mornings from watchlist"));
+    app.render_once();
+    assert!(
+        app.find(Role::Button, "Add Mornings to watchlist")
+            .is_some()
+    );
+    assert!(
+        app.find(Role::Button, "Remove Evenings from watchlist")
+            .is_some()
+    );
+
+    // Each opens its playlist.
+    assert!(app.click(Role::Button, "Playlist Evenings"));
+    let PageKind::Playlist(page) = top(&app) else {
+        panic!("not the playlist: {:?}", top(&app));
+    };
+    assert_eq!(page.playlist.id, "chpls-2");
+    assert_eq!(page.channel_name, "Elsewhere");
+    assert!(app.click(Role::Button, "Back"));
+
+    // The channels are a tab away.
+    assert!(app.click(Role::Button, "Channels"));
+    app.render_once();
+    let followed = Channel {
+        followed: true,
+        ..channel()
+    };
+    if let Some(PageKind::Following(page)) = app.state_mut().pages.last_mut().map(|p| &mut p.kind) {
+        page.channels = Loadable::Ready(vec![followed]);
+    }
+    shot(&mut app, "following-channels");
+    assert!(app.find(Role::Button, "Channel Sample Channel").is_some());
+    assert!(app.find(Role::Button, "Following").is_some());
+}
+
+#[test]
 fn a_video_opened_from_a_playlist_plays_on_through_it() {
     let mut app = tall_app();
     let id = open_playlist(&mut app);
@@ -2545,7 +2612,7 @@ fn a_bulk_rename_takes_a_regular_expression_and_says_when_it_isnt_one() {
 #[test]
 fn a_playlist_is_added_to_the_watchlist_by_who_is_signed_in() {
     let mut app = app();
-    let id = open_playlist(&mut app);
+    open_playlist(&mut app);
     assert!(app.click(Role::Button, "Add to watchlist"));
     app.render_once();
     assert!(
@@ -2562,7 +2629,7 @@ fn a_playlist_is_added_to_the_watchlist_by_who_is_signed_in() {
     assert!(app.find(Role::Button, "Remove from watchlist").is_some());
     // The platform said no: it is not in it after all.
     app.state_mut()
-        .playlist_followed(id, true, Err(crate::api::Error::new("No.")));
+        .playlist_followed("chpls-1", true, Err(crate::api::Error::new("No.")));
     app.render_once();
     assert!(app.find(Role::Button, "Add to watchlist").is_some());
 }
