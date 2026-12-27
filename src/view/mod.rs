@@ -2,6 +2,7 @@
 //! under it the page on top of the navigation stack.
 
 mod channel;
+mod manage;
 mod media;
 mod my_channels;
 mod preferences;
@@ -40,6 +41,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> Element {
         PageKind::Mine(p) => my_channels::view(state, cx, page.id, p),
         PageKind::Media(p) => media::view(state, cx, page.id, p),
         PageKind::Preferences(p) => preferences::view(cx, page.id, p),
+        PageKind::Manage(p) => manage::view(state, cx, page.id, p),
     };
     toasts(cx, &state.toasts, |s| &mut s.toasts);
     if let Account::SigningIn(sign_in) = &state.account {

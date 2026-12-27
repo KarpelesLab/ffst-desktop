@@ -965,3 +965,288 @@ fn preferences_that_dont_load_offer_to_try_again() {
     };
     assert_eq!(page.preferences, Loadable::Loading);
 }
+
+/// Click the tab named `name`, found by its words.
+fn click_tab(app: &mut App<State>, name: &str) -> bool {
+    app.render_once();
+    match app.find_text(name) {
+        Some(tab) => app.click_at(tab.bounds.center()),
+        None => false,
+    }
+}
+
+/// The app signed in as the owner of the sample channel, on the page of
+/// one of its videos.
+fn managing_app(status: &str) -> App<State> {
+    let mut app = app();
+    app.state_mut().account = Account::SignedIn {
+        user: Some(User { name: "Ada".into() }),
+        kept: Kept::Stored,
+    };
+    app.state_mut().mine = Loadable::Ready(vec![channel()]);
+    app.state_mut().open_media(Media {
+        status: status.into(),
+        width: 1920,
+        height: 1080,
+        ..media(3)
+    });
+    app
+}
+
+#[test]
+fn only_the_owner_of_a_video_is_offered_to_manage_it() {
+    let mut app = app();
+    app.state_mut().open_media(media(3));
+    app.render_once();
+    assert!(app.find(Role::Button, "Manage").is_none());
+
+    let mut app = managing_app("valid");
+    app.render_once();
+    assert!(app.click(Role::Button, "Manage"));
+    assert!(matches!(top(&app), PageKind::Manage(_)));
+    assert_eq!(app.state().title(), format!("{} - FF.ST", media(3).name));
+    // Until the platform described it, there is nothing to edit.
+    shot(&mut app, "manage-loading");
+    assert!(app.find(Role::Button, "Save changes").is_none());
+    let id = app.state().top().id;
+    app.state_mut()
+        .details_loaded(id, Err(crate::api::Error::new("Couldn't reach ff.st.")));
+    app.render_once();
+    assert!(app.find_text("Couldn't reach ff.st.").is_some());
+    assert!(app.click(Role::Button, "Try again"));
+    let PageKind::Manage(page) = top(&app) else {
+        unreachable!()
+    };
+    assert_eq!(page.details, Loadable::Loading);
+    assert!(app.click(Role::Button, "Back"));
+    assert!(matches!(top(&app), PageKind::Media(_)));
+}
+
+#[test]
+fn the_owner_edits_and_deletes_their_video() {
+    use crate::api::manage::{Chapter, Details, Language, Preview, Source, Stream, Variant};
+    use crate::app::manage::{Confirm, ManagePage, ManageTab};
+
+    fn page(app: &App<State>) -> &ManagePage {
+        match top(app) {
+            PageKind::Manage(page) => page,
+            other => panic!("not the manage page: {other:?}"),
+        }
+    }
+    let mut app = managing_app("valid");
+    let media_page = app.state().top().id;
+    app.state_mut().open_manage(media_page);
+    let id = app.state().top().id;
+    let texts = |text: &str| [("en-US".to_owned(), text.to_owned())].into();
+    app.state_mut().details_loaded(
+        id,
+        Ok(Details {
+            id: "chmed-3".into(),
+            channel_id: "chan-1".into(),
+            key: "key3".into(),
+            status: "valid".into(),
+            visibility: "unlisted".into(),
+            audience: "all".into(),
+            projection: "flat".into(),
+            stereo: "mono".into(),
+            name: texts("Tuning a piano by ear"),
+            description: texts("Filmed over three mornings."),
+            languages: vec![Language {
+                code: "en-US".into(),
+                name: "English".into(),
+            }],
+            width: 1920,
+            height: 1080,
+            duration: 680.0,
+            views: 4_011,
+            created: crate::format::now() - 86_400 * 3,
+            license: "private".into(),
+            region: "*".into(),
+            default_preview: Some("chmpr-1".into()),
+            access: "O".into(),
+            ..Details::default()
+        }),
+    );
+    shot(&mut app, "manage-details");
+    assert!(app.find_text("Managing this video of yours").is_some());
+    assert_eq!(page(&app).form.name.text(), "Tuning a piano by ear");
+    assert!(app.find(Role::ComboBox, "Visibility").is_some());
+    assert_eq!(page(&app).form.visibility.value(), "unlisted");
+    assert!(app.find(Role::Button, "Save changes").is_some());
+
+    // The title, typed over, is what saving sends.
+    assert!(click_field(&mut app, 1));
+    assert!(app.type_text(", again"));
+    assert_eq!(page(&app).form.name.text(), "Tuning a piano by ear, again");
+    assert!(app.click(Role::Button, "Save changes"));
+    assert!(page(&app).busy);
+    app.render_once();
+    assert!(app.find(Role::Button, "Saving…").is_some());
+    app.state_mut()
+        .details_saved(id, Default::default(), Ok(()));
+    shot(&mut app, "manage-saved");
+    assert!(app.find_text("Saved.").is_some());
+
+    // Thumbnails: the one the video shows is marked, and one is deleted
+    // only once that was confirmed.
+    assert!(click_tab(&mut app, "Thumbnails"));
+    assert_eq!(page(&app).tab, ManageTab::Thumbnails);
+    let preview = |n: u32| Preview {
+        id: format!("chmpr-{n}"),
+        picture: Some(format!("https://sample/thumb/{n}")),
+        size: "1920x1080".into(),
+        created: 0,
+    };
+    app.state_mut()
+        .previews_loaded(id, Ok(vec![preview(1), preview(2)]));
+    shot(&mut app, "manage-thumbnails");
+    assert!(app.find_text("Shown · 1920x1080").is_some());
+    // No video loaded here: no picture to make a thumbnail of.
+    assert!(app.find(Role::Button, "Load the video").is_some());
+    assert!(!app.click(Role::Button, "Use the current picture") || !page(&app).busy);
+    assert!(app.click(Role::Button, "Delete the thumbnail"));
+    assert!(matches!(page(&app).confirm, Some(Confirm::Preview(_))));
+    shot(&mut app, "manage-thumbnail-delete");
+    assert!(app.click(Role::Button, "No"));
+    assert_eq!(page(&app).confirm, None);
+
+    // Chapters: listed in order, added at a time written, changed in place.
+    assert!(click_tab(&mut app, "Chapters"));
+    let chapter = |id: &str, kind: &str, position: f64, name: &str| Chapter {
+        id: id.into(),
+        kind: kind.into(),
+        position,
+        name: name.into(),
+    };
+    app.state_mut().chapters_loaded(
+        id,
+        Ok(vec![
+            chapter("a", "opening", 0.0, ""),
+            chapter("b", "content", 90.0, "The first string"),
+        ]),
+    );
+    shot(&mut app, "manage-chapters");
+    assert!(app.find_text("The first string").is_some());
+    assert!(app.find_text("Opening").is_some());
+    assert!(app.click(Role::Button, "Add chapter"));
+    // (Nowhere to add it: no time written, no video loaded.)
+    assert!(!page(&app).busy);
+    assert!(app.click(Role::Button, "Edit the chapter at 1:30"));
+    shot(&mut app, "manage-chapter-edit");
+    let (edited, draft) = page(&app)
+        .edited_chapter
+        .as_ref()
+        .expect("a chapter edited");
+    assert_eq!((edited.as_str(), draft.time.text()), ("b", "1:30"));
+    assert!(app.click(Role::Button, "Save"));
+    assert!(page(&app).busy);
+    app.state_mut().chapters_changed(
+        id,
+        Some("b".into()),
+        Ok(vec![chapter("b", "content", 90.0, "The second string")]),
+    );
+    app.render_once();
+    assert!(app.find_text("The second string").is_some());
+    assert!(app.click(Role::Button, "Delete the chapter at 0:00"));
+    assert!(app.click(Role::Button, "Yes, delete the chapter at 0:00"));
+    assert!(page(&app).busy);
+    app.state_mut()
+        .chapters_changed(id, Some("a".into()), Ok(Vec::new()));
+    app.render_once();
+    assert!(app.find_text("Opening").is_none());
+
+    // Variants: the file, its streams, and a title for one.
+    assert!(click_tab(&mut app, "Variants"));
+    app.state_mut().variants_loaded(
+        id,
+        Ok(vec![Variant {
+            id: "chmva-1".into(),
+            created: crate::format::now() - 86_400 * 3,
+            sources: vec![Source {
+                filename: "piano-final.mp4".into(),
+                blocked: false,
+            }],
+            streams: vec![
+                Stream {
+                    id: "s0".into(),
+                    kind: "video".into(),
+                    param: "h264".into(),
+                    key: "0".into(),
+                    enabled: true,
+                    ..Stream::default()
+                },
+                Stream {
+                    id: "s1".into(),
+                    kind: "audio".into(),
+                    param: "aac".into(),
+                    key: "1".into(),
+                    language: "en-US".into(),
+                    enabled: false,
+                    ..Stream::default()
+                },
+            ],
+        }]),
+    );
+    shot(&mut app, "manage-variants");
+    assert!(app.find_text("piano-final.mp4").is_some());
+    assert!(app.find_text("Disabled").is_some());
+    assert!(app.click(Role::Button, "Rename the audio stream 1 (en-US)"));
+    assert_eq!(
+        page(&app).edited_stream,
+        Some(("chmva-1".into(), "s1".into()))
+    );
+    shot(&mut app, "manage-stream-rename");
+    assert!(app.click(Role::Button, "Cancel"));
+    assert_eq!(page(&app).edited_stream, None);
+
+    assert!(click_tab(&mut app, "Info"));
+    shot(&mut app, "manage-info");
+    assert!(app.find_text("Ready").is_some());
+    assert!(app.find_text("1920x1080").is_some());
+    assert!(app.find_text("Everywhere").is_some());
+
+    // Deleting asks first, and leaves for where the video was opened from.
+    assert!(click_tab(&mut app, "Details"));
+    assert!(app.click(Role::Button, "Delete video…"));
+    shot(&mut app, "manage-delete");
+    assert!(
+        app.find_text("Are you sure you want to delete this video? This can't be undone.")
+            .is_some()
+    );
+    assert!(app.click(Role::Button, "Cancel"));
+    assert_eq!(page(&app).confirm, None);
+    assert!(app.click(Role::Button, "Delete video…"));
+    assert!(app.click(Role::Button, "Delete video"));
+    assert!(page(&app).busy);
+    app.state_mut().media_deleted(id, Ok(()));
+    app.render_once();
+    assert!(matches!(top(&app), PageKind::Feed(_)));
+    assert!(app.find_text("The video was deleted.").is_some());
+}
+
+#[test]
+fn a_video_being_prepared_says_so_instead_of_playing() {
+    let mut app = managing_app("preparing");
+    shot(&mut app, "media-preparing");
+    assert!(app.find_text("This video is being prepared").is_some());
+    assert!(app.find(Role::Button, "Play").is_none());
+    // Its owner still gets to it.
+    assert!(app.find(Role::Button, "Manage").is_some());
+
+    if let Some(PageKind::Media(page)) = app.state_mut().pages.last_mut().map(|p| &mut p.kind)
+        && let Some(media) = page.media.ready_mut()
+    {
+        media.status = "deleted".into();
+    }
+    app.render_once();
+    assert!(app.find_text("This video has been deleted").is_some());
+
+    // Ready: the stage is back.
+    if let Some(PageKind::Media(page)) = app.state_mut().pages.last_mut().map(|p| &mut p.kind)
+        && let Some(media) = page.media.ready_mut()
+    {
+        media.status = "valid".into();
+    }
+    app.render_once();
+    assert!(app.find(Role::Button, "Play").is_some());
+}

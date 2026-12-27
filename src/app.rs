@@ -25,6 +25,7 @@ mod preferences;
 #[cfg(test)]
 pub use preferences::Preferences;
 pub use preferences::{PreferencesPage, Setting};
+pub mod manage;
 
 /// The search field's key, to give it the keyboard by.
 pub const SEARCH_FIELD: &str = "search";
@@ -166,6 +167,8 @@ pub struct MediaPage {
     subtitle_choices: u64,
     /// The playback's details show over the picture.
     pub stats: bool,
+    /// Its video isn't ready yet: the wait for it.
+    preparing: manage::Preparing,
 }
 
 impl MediaPage {
@@ -186,6 +189,7 @@ impl MediaPage {
             subtitle: Select::new(Some(0)),
             subtitle_choices: 0,
             stats: false,
+            preparing: Default::default(),
         }
     }
 
@@ -281,6 +285,7 @@ pub enum PageKind {
     /// The signed-in user's own channels.
     Mine(MinePage),
     Preferences(PreferencesPage),
+    Manage(manage::ManagePage),
 }
 
 /// A page on the navigation stack.
@@ -615,6 +620,7 @@ impl State {
             PageKind::Following(_) => Some("Following"),
             PageKind::Mine(_) => Some("My channels"),
             PageKind::Preferences(_) => Some("Preferences"),
+            PageKind::Manage(p) => Some(p.name()),
         };
         match page {
             Some(page) if !page.is_empty() => format!("{page} - FF.ST"),
@@ -822,6 +828,7 @@ impl State {
             }
             PageKind::Mine(_) => self.refresh_mine(),
             PageKind::Preferences(_) => self.load_preferences(page_id),
+            PageKind::Manage(_) => self.reload_manage(page_id),
         }
     }
 
@@ -876,6 +883,7 @@ impl State {
             PageKind::Following(_) => self.load_following(id),
             PageKind::Mine(_) => self.refresh_mine(),
             PageKind::Preferences(_) => self.load_preferences(id),
+            PageKind::Manage(_) => self.reload_manage(id),
         }
     }
 
@@ -938,6 +946,7 @@ impl State {
             }
             Err(e) => p.media = Loadable::Failed(e.message),
         }
+        self.media_arrived(page_id);
         self.load_comments(page_id);
     }
 
@@ -1011,6 +1020,8 @@ impl State {
             // Nor can their preferences.
             self.pages
                 .retain(|p| !matches!(p.kind, PageKind::Preferences(_)));
+            self.pages
+                .retain(|p| !matches!(p.kind, PageKind::Manage(_)));
         }
         let ids: Vec<u64> = self.pages.iter().map(|p| p.id).collect();
         for id in ids {
@@ -1200,6 +1211,10 @@ impl State {
         let Some(p) = self.media_page(page_id) else {
             return;
         };
+        // A media being prepared has no stream to ask for yet.
+        if p.media.ready().is_some_and(Media::not_ready) {
+            return;
+        }
         let (resume, quality) = match p.player() {
             Some(player) => (Some(player.video.position()), player.quality()),
             None => (None, Quality::Auto),

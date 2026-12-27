@@ -2,7 +2,7 @@
 
 use stipple::prelude::*;
 
-use super::{PAD, avatar, caption, failure, follow_button, link, loading, stage};
+use super::{PAD, avatar, caption, failure, follow_button, link, loading, manage, stage};
 use crate::api::{Comment, Media};
 use crate::app::{Loadable, MediaPage, State};
 use crate::format;
@@ -29,14 +29,12 @@ pub fn view(state: &State, cx: &mut Cx<State>, page_id: u64, page: &MediaPage) -
     let tallest = (window.height - 220.0 - stage::BAR).max(180.0);
     let width = width.min((tallest * shape).round()).max(280.0);
     let picture = (width / shape).round();
-    let video = stage::stage(
-        state,
-        cx,
-        page_id,
-        page,
-        Some(media),
-        Some(Size::new(width, picture + stage::BAR)),
-    )
+    let size = Size::new(width, picture + stage::BAR);
+    let video = match media.not_ready() {
+        // Nothing to play yet: say so where the video would be.
+        true => manage::not_ready(state, cx, media, size),
+        false => stage::stage(state, cx, page_id, page, Some(media), Some(size)),
+    }
     .radius(12.0)
     .clip();
 
@@ -95,6 +93,11 @@ fn people(state: &State, cx: &mut Cx<State>, page_id: u64, media: &Media) -> Ele
         items.push(follow_button(cx, channel));
     }
     items.push(spacer());
+    // The owner's way to what only they can do to it.
+    if state.owns(&media.channel_id) {
+        let manage = Button::new("Manage").variant(Variant::Secondary).view(cx);
+        items.push(manage.on_tap(cx, move |s: &mut State| s.open_manage(page_id)));
+    }
     let url = media.web_url();
     let site = Button::new("Open on ff.st")
         .variant(Variant::Ghost)

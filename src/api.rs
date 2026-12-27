@@ -16,6 +16,7 @@ pub use preferences::{
     AUTOPLAY_NEXT, AUTOSKIP, CONTENTS, Choice, Language, PLAYBACK_QUALITY, Profile,
     ProfileLanguage, Settings, preferred_track, sound_languages, subtitle_for,
 };
+pub mod manage;
 
 /// The API and the site live on the same host.
 pub const HOST: &str = "ff.st";
@@ -193,6 +194,8 @@ pub struct Media {
     /// preparation stands (`valid` once it can be watched), in the
     /// platform's words.
     pub visibility: String,
+    /// Where the platform is with it: `valid` once it can be played,
+    /// `preparing` while it is encoded (see [`Media::not_ready`]).
     pub status: String,
 }
 
