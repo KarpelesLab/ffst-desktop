@@ -4,6 +4,7 @@
 use stipple::prelude::*;
 
 use super::{PAD, caption, centered, failure, loading};
+use crate::api::{Playlist, Visibility};
 use crate::app::{FileState, Item, Loadable, State, UrlStage};
 
 /// How wide the page's column gets.
@@ -40,13 +41,17 @@ pub fn view(state: &State, cx: &mut Cx<State>, page_id: u64) -> Element {
         let body = alone(cx, "Sign in to upload videos to your channels.", sign_in);
         return column(vec![head, body]).grow(1.0);
     }
-    let channels = match &state.mine {
+    let channels = state.upload_channels();
+    // (A channel the upload was opened for is there whatever the list of
+    // the user's own says.)
+    match &state.mine {
+        _ if !channels.is_empty() => {}
         Loadable::Loading => return column(vec![head, loading(cx)]).grow(1.0),
         Loadable::Failed(error) => {
             return column(vec![head, failure(cx, error, page_id)]).grow(1.0);
         }
-        Loadable::Ready(channels) => channels,
-    };
+        Loadable::Ready(_) => {}
+    }
     if channels.is_empty() {
         // Channels are made on the site.
         let open = button(cx, "Open ff.st").on_tap(cx, |s: &mut State| {
@@ -59,6 +64,7 @@ pub fn view(state: &State, cx: &mut Cx<State>, page_id: u64) -> Element {
     let names: Vec<&str> = channels.iter().map(|c| c.name.as_str()).collect();
     let chosen = &state.uploads.channel;
     let to = select(cx, &names, chosen, |s: &mut State| &mut s.uploads.channel)
+        .on_change(cx, State::upload_channel_chosen)
         .width(280.0)
         .a11y_label("Channel");
     let to = row(vec![label(cx, "Channel"), to])
@@ -88,6 +94,12 @@ pub fn view(state: &State, cx: &mut Cx<State>, page_id: u64) -> Element {
         })
         .on_drop_hover(cx, |s: &mut State, over| s.uploads.hover = over);
     column(vec![head, page]).grow(1.0)
+}
+
+/// What a menu of the channel's playlists offers: none, then each.
+fn playlist_names<'a>(playlists: &'a [Playlist], none: &'a str) -> Vec<&'a str> {
+    let names = playlists.iter().map(|p| p.name.as_str());
+    std::iter::once(none).chain(names).collect()
 }
 
 /// Where files are chosen or dropped, and the queue of them.
@@ -124,6 +136,21 @@ fn files(state: &State, cx: &mut Cx<State>) -> Element {
     .radius(theme.radius);
 
     let mut parts = vec![zone];
+    // The playlist the files queued from now on go into, where the
+    // channel has some.
+    if let Some(playlists) = uploads.playlists.ready().filter(|p| !p.is_empty()) {
+        let names = playlist_names(playlists, "No playlist");
+        let menu = select(cx, &names, &uploads.playlist, |s: &mut State| {
+            &mut s.uploads.playlist
+        })
+        .width(280.0)
+        .a11y_label("Playlist for the files");
+        parts.push(
+            row(vec![label(cx, "Add to playlist (optional)"), menu])
+                .gap(theme.spacing.md)
+                .align(Align::Start, Align::Center),
+        );
+    }
     if uploads.items.is_empty() {
         return column(parts).gap(theme.spacing.md);
     }
@@ -184,7 +211,10 @@ fn file_row(cx: &mut Cx<State>, item: &Item) -> Element {
         FileState::Failed(error) => (format!("Failed: {error}"), theme.palette.danger),
         FileState::Cancelled => ("Cancelled".to_owned(), theme.palette.text_muted),
     };
-    let about = format!("{} · to {}", size(item.size), item.channel.name);
+    let mut about = format!("{} · to {}", size(item.size), item.channel.name);
+    if let Some(playlist) = &item.playlist {
+        about.push_str(&format!(" · in “{}”", playlist.name));
+    }
     let mut what = vec![
         label(cx, item.name.clone()).ellipsis(Ellipsis::Middle),
         caption(cx, about),
@@ -235,7 +265,8 @@ fn from_address(state: &State, cx: &mut Cx<State>) -> Element {
         .on_change(cx, State::upload_link_changed)
         .on_submit(cx, State::add_from_url);
     let name = text_field(cx, &uploads.name, |s: &mut State| &mut s.uploads.name)
-        .placeholder("Video title");
+        .placeholder("Video title")
+        .on_change(cx, State::guess_link_playlist);
     let description = text_area(cx, &uploads.description, |s: &mut State| {
         &mut s.uploads.description
     })
@@ -250,6 +281,7 @@ fn from_address(state: &State, cx: &mut Cx<State>) -> Element {
         field(cx, "Link", link),
         field(cx, "Title (optional)", name),
         field(cx, "Description (optional)", description),
+        link_playlist(state, cx, busy),
     ];
 
     if let Some(job) = &uploads.job {
@@ -299,6 +331,89 @@ fn from_address(state: &State, cx: &mut Cx<State>) -> Element {
     };
     parts.push(row(vec![add]).align(Align::End, Align::Center));
     column(parts).gap(theme.spacing.md)
+}
+
+/// The playlist the address's video goes into: one of the channel's, the
+/// one its title names until another is picked, or a new one.
+fn link_playlist(state: &State, cx: &mut Cx<State>, busy: bool) -> Element {
+    let theme = *cx.theme();
+    let uploads = &state.uploads;
+    let none = match uploads.playlists {
+        Loadable::Loading => "Loading…",
+        _ => "No playlist",
+    };
+    let playlists = uploads.playlists.ready().map_or(&[][..], Vec::as_slice);
+    let names = playlist_names(playlists, none);
+    let menu = select(cx, &names, &uploads.link_playlist, |s: &mut State| {
+        &mut s.uploads.link_playlist
+    })
+    .on_change(cx, State::link_playlist_chosen)
+    .a11y_label("Playlist for the address")
+    .grow(1.0);
+    let new = Button::new("New playlist")
+        .variant(Variant::Secondary)
+        .view(cx);
+    let new = if busy || uploads.new_playlist {
+        new.disabled(true).opacity(0.5)
+    } else {
+        new.on_tap(cx, |s: &mut State| s.set_new_upload_playlist(true))
+    };
+    let mut parts = vec![
+        caption(cx, "Playlist (optional)"),
+        row(vec![menu, new])
+            .gap(theme.spacing.sm)
+            .align(Align::Start, Align::Center),
+    ];
+    if uploads.link_playlist_guessed {
+        let says = "Matched from the title.";
+        parts.push(Element::text(
+            says,
+            theme.typography.caption,
+            theme.palette.success,
+        ));
+    }
+    if let Loadable::Failed(error) = &uploads.playlists {
+        let says = format!("The channel's playlists couldn't be listed: {error}");
+        parts.push(Element::text(says, theme.typography.caption, theme.palette.danger).wrap());
+    }
+    if uploads.new_playlist {
+        let making = uploads.creating_playlist;
+        let name = text_field(cx, &uploads.new_playlist_name, |s: &mut State| {
+            &mut s.uploads.new_playlist_name
+        })
+        .placeholder("The new playlist's name")
+        .on_submit(cx, State::create_upload_playlist);
+        let visibility = select(
+            cx,
+            &Visibility::ALL.map(Visibility::label),
+            &uploads.new_playlist_visibility,
+            |s: &mut State| &mut s.uploads.new_playlist_visibility,
+        )
+        .width(130.0)
+        .a11y_label("Who sees the new playlist");
+        let cancel = Button::new("Cancel").variant(Variant::Ghost).view(cx);
+        let cancel = cancel.on_tap(cx, |s: &mut State| s.set_new_upload_playlist(false));
+        let create = button(cx, if making { "Creating…" } else { "Create" })
+            .a11y_label("Create the playlist");
+        let create = if making || uploads.new_playlist_name.text().trim().is_empty() {
+            create.disabled(true).opacity(0.5)
+        } else {
+            create.on_tap(cx, State::create_upload_playlist)
+        };
+        parts.push(
+            column(vec![
+                name,
+                row(vec![visibility, spacer(), cancel, create])
+                    .gap(theme.spacing.sm)
+                    .align(Align::Start, Align::Center),
+            ])
+            .gap(theme.spacing.sm)
+            .padding(Insets::uniform(theme.spacing.md))
+            .fill(theme.palette.surface)
+            .radius(theme.radius),
+        );
+    }
+    column(parts).gap(4.0)
 }
 
 #[cfg(test)]

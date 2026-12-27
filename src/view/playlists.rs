@@ -189,6 +189,7 @@ pub fn page(state: &State, cx: &mut Cx<State>, page_id: u64, page: &PlaylistPage
         head.push(
             row(vec![
                 tool(cx, "Add videos", State::open_add_videos),
+                tool(cx, "Upload to this playlist", State::upload_to_playlist),
                 tool(cx, "Rename", State::open_rename_playlist),
                 tool(cx, "Bulk rename videos", State::open_bulk_rename),
                 tool(cx, "External links", State::open_playlist_links),

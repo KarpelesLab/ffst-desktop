@@ -650,8 +650,15 @@ fn my_channels_lists_them_and_makes_and_deletes_one() {
     assert!(app.find(Role::Button, "Manage Third Channel").is_some());
     assert!(app.find(Role::Button, "Create").is_none());
 
-    // Deleting asks for the channel's name first.
-    assert!(app.click(Role::Button, "Delete Second Channel"));
+    // Deleting asks for the channel's name first. (Its button is off, as
+    // the site's is: without it, the question is asked as it would.)
+    if super::my_channels::DELETE_CHANNEL {
+        assert!(app.click(Role::Button, "Delete Second Channel"));
+    } else {
+        assert!(app.find(Role::Button, "Delete Second Channel").is_none());
+        let second = app.state().mine.ready().unwrap()[1].clone();
+        app.state_mut().ask_delete(id, second);
+    }
     shot(&mut app, "my-channels-delete");
     assert!(app.find_text("Delete channel").is_some());
     app.click(Role::Button, "Delete channel");
@@ -730,7 +737,7 @@ fn a_channels_owner_sees_all_of_its_media_and_its_settings() {
     let row = |n: u32, standing: &str| format!("{}, {standing}", media(n).name);
     assert!(app.find(Role::Button, &row(1, "Public")).is_some());
     assert!(app.find(Role::Button, &row(2, "Private")).is_some());
-    let unready = row(3, "Unlisted, Not ready (processing)");
+    let unready = row(3, "Unlisted, This video is not ready yet");
     assert!(app.find(Role::Button, &unready).is_some());
 
     // Only those no playlist holds: the list starts over.
@@ -1335,6 +1342,7 @@ mod upload {
             &self,
             _: &Api,
             channel_id: &str,
+            _: Option<&str>,
             path: &Path,
             cancel: &AtomicBool,
             sent: Box<dyn Fn(u64) + Send + Sync>,
@@ -1965,4 +1973,305 @@ fn an_owned_video_is_added_to_a_playlist() {
     );
     assert!(app.click(Role::Button, "Done"));
     assert_eq!(app.state().playlist_ui.dialog, None);
+}
+
+// ---- What an owner's pages have to do with each other ----------------------
+
+/// The sample channel as the platform answers it to who may change it,
+/// with a banner.
+fn managed_channel() -> Channel {
+    Channel {
+        banner: Some("https://sample/banner".into()),
+        manage: true,
+        ..channel()
+    }
+}
+
+/// Open the sample channel's page as the platform answered `channel` for
+/// it; the page's id.
+fn open_channel_as(app: &mut App<State>, channel: Channel) -> u64 {
+    app.state_mut().open_channel("sample");
+    let id = app.state().top().id;
+    if let Some(PageKind::Channel(page)) = app.state_mut().pages.last_mut().map(|p| &mut p.kind) {
+        page.channel = Loadable::Ready(channel);
+    }
+    app.state_mut().channel_seen(id);
+    app.state_mut().videos_loaded(id, 0, videos(1..4, 1));
+    app.render_once();
+    id
+}
+
+#[test]
+fn a_channel_the_platform_lets_one_change_is_ones_own() {
+    let mut app = owner_app();
+    app.state()
+        .images
+        .insert("https://sample/banner", picture(750, 250, 3));
+    // Listed among nobody's: only the platform's word makes it theirs.
+    app.state_mut().mine = Loadable::Ready(Vec::new());
+    let id = open_channel_as(&mut app, managed_channel());
+    shot(&mut app, "channel-banner");
+    assert!(app.find_text("Public videos").is_some());
+    assert!(app.find_text("All videos").is_some());
+    assert!(app.find_text("Settings").is_some());
+    let banner = app.find_text("The channel's banner").expect("the banner");
+    // Across the window, in its own shape at most.
+    assert_eq!(banner.bounds.size.width, 1280.0);
+    assert_eq!(banner.bounds.size.height, 180.0);
+
+    // Its videos go up from here: the Upload page opens on it.
+    assert!(app.click(Role::Button, "Upload"));
+    assert!(matches!(top(&app), PageKind::Upload));
+    shot(&mut app, "channel-upload");
+    assert_eq!(
+        app.state().upload_channel().map(|c| c.id.as_str()),
+        Some("chan-1")
+    );
+    assert!(app.find(Role::Button, "Choose a file…").is_some());
+    app.state_mut().back();
+
+    // The platform says otherwise the next time: the owner's tabs go.
+    if let Some(PageKind::Channel(page)) = app.state_mut().pages.last_mut().map(|p| &mut p.kind) {
+        page.channel = Loadable::Ready(channel());
+    }
+    app.state_mut().channel_seen(id);
+    app.render_once();
+    assert!(app.find_text("All videos").is_none());
+    assert!(app.find(Role::Button, "Upload").is_none());
+    // And a channel without a banner shows none.
+    assert!(app.find_text("The channel's banner").is_none());
+}
+
+#[test]
+fn the_owners_list_manages_adds_and_deletes_its_videos() {
+    let mut app = owner_app();
+    let id = open_channel_as(&mut app, channel());
+    assert!(app.click(Role::Button, "All videos"));
+    let listed = |n: u32, status: &str| Media {
+        visibility: "private".into(),
+        status: status.into(),
+        ..media(n)
+    };
+    let all = vec![
+        listed(1, "valid"),
+        listed(2, "preparing"),
+        listed(3, "valid"),
+    ];
+    let page = ApiPage {
+        items: all,
+        pages: 1,
+        total: 3,
+    };
+    app.state_mut().all_loaded(id, 0, Ok(page));
+    shot(&mut app, "channel-all-videos-actions");
+    // One being encoded says so as its page does.
+    let preparing = format!("{}, Private, This video is being prepared", media(2).name);
+    assert!(app.find(Role::Button, &preparing).is_some());
+
+    // Into a playlist, without leaving the list.
+    let name = media(1).name;
+    assert!(app.click(Role::Button, &format!("Add {name} to a playlist")));
+    let adding = match &app.state().playlist_ui.dialog {
+        Some(PlaylistDialog::AddTo { media }) => media.id.clone(),
+        other => panic!("not asked which playlist: {other:?}"),
+    };
+    assert_eq!(adding, "chmed-1");
+    app.state_mut().close_playlist_dialog();
+
+    // Managed over its own page, as on the site.
+    assert!(app.click(Role::Button, &format!("Manage {name}")));
+    let PageKind::Manage(page) = top(&app) else {
+        panic!("not managed: {:?}", top(&app));
+    };
+    assert_eq!(page.media_id, "chmed-1");
+    assert!(app.click(Role::Button, "Back"));
+    assert!(matches!(top(&app), PageKind::Media(_)));
+    assert!(app.click(Role::Button, "Back"));
+
+    // Deleted once that is confirmed.
+    let name = media(3).name;
+    assert!(app.click(Role::Button, &format!("Delete {name}")));
+    shot(&mut app, "channel-all-videos-delete");
+    assert!(
+        app.find_text("Are you sure you want to delete this video? This can't be undone.")
+            .is_some()
+    );
+    assert!(app.click(Role::Button, "Cancel"));
+    let owner = |app: &App<State>| match top(app) {
+        PageKind::Channel(page) => (page.owner.deleting.is_some(), page.owner.removing),
+        other => panic!("not the channel: {other:?}"),
+    };
+    assert_eq!(owner(&app), (false, false));
+    assert!(app.click(Role::Button, &format!("Delete {name}")));
+    assert!(app.click(Role::Button, "Delete video"));
+    assert_eq!(owner(&app), (true, true));
+    app.render_once();
+    assert!(app.find(Role::Button, "Deleting…").is_some());
+    app.state_mut().listed_deleted(id, "chmed-3", Ok(()));
+    app.render_once();
+    assert_eq!(owner(&app), (false, false));
+    assert!(app.find(Role::Button, &format!("Delete {name}")).is_none());
+    assert!(app.find_text("2 videos").is_some());
+    assert!(app.find_text("The video was deleted.").is_some());
+    // Gone from the public list under it too.
+    let PageKind::Channel(page) = top(&app) else {
+        unreachable!()
+    };
+    assert!(page.videos.items.iter().all(|m| m.id != "chmed-3"));
+}
+
+#[test]
+fn my_channels_uploads_to_each_and_deletes_none() {
+    let mut app = owner_app();
+    app.state_mut().open_mine();
+    app.render_once();
+    assert!(app.find(Role::Button, "Delete Sample Channel").is_none());
+    assert!(app.click(Role::Button, "Upload to Second Channel"));
+    assert!(matches!(top(&app), PageKind::Upload));
+    assert_eq!(
+        app.state().upload_channel().map(|c| c.id.as_str()),
+        Some("chan-2")
+    );
+}
+
+#[test]
+fn what_is_uploaded_goes_into_the_playlist_chosen() {
+    use crate::app::FileState;
+    let mut app = owner_app();
+    open_playlist(&mut app);
+    if let Some(PageKind::Playlist(page)) = app.state_mut().pages.last_mut().map(|p| &mut p.kind) {
+        page.described = true;
+    }
+    app.render_once();
+    assert!(app.click(Role::Button, "Upload to this playlist"));
+    assert!(matches!(top(&app), PageKind::Upload));
+    assert_eq!(
+        app.state().upload_channel().map(|c| c.id.as_str()),
+        Some("chan-1")
+    );
+    // The channel's playlists arrive: the one it was opened for is chosen,
+    // for files and for an address.
+    let other = Playlist {
+        id: "chpls-2".into(),
+        key: "show".into(),
+        name: "Some Show".into(),
+        ..playlist()
+    };
+    app.state_mut()
+        .upload_playlists_loaded("chan-1", Ok(vec![other, playlist()]));
+    shot(&mut app, "upload-to-playlist");
+    let chosen = |app: &App<State>| {
+        let uploads = &app.state().uploads;
+        let id = |p: Option<&Playlist>| p.map(|p| p.id.clone());
+        (id(uploads.file_playlist()), id(uploads.link_playlist()))
+    };
+    let mornings = Some("chpls-1".to_owned());
+    assert_eq!(chosen(&app), (mornings.clone(), mornings.clone()));
+    assert!(app.find_text("Add to playlist (optional)").is_some());
+
+    app.state_mut()
+        .queue_uploads(vec![("/videos/clip.mp4".into(), 2000)]);
+    app.render_once();
+    assert!(
+        app.find_text("2.0 KB · to Sample Channel · in “Mornings”")
+            .is_some()
+    );
+    assert!(app.click(Role::Button, "Upload 1 file"));
+    let item = &app.state().uploads.items[0];
+    assert_eq!(item.state, FileState::Uploading);
+    assert_eq!(
+        item.playlist.as_ref().map(|p| p.id.as_str()),
+        Some("chpls-1")
+    );
+
+    // An address whose title names another playlist stays in the one the
+    // page was opened for.
+    assert!(click_field(&mut app, 1));
+    assert!(app.type_text("https://example.com/Some.Show.S01E02.1080p.mkv"));
+    assert_eq!(app.state().uploads.name.text(), "Some Show S01E02");
+    assert_eq!(chosen(&app).1, mornings);
+    assert!(app.find_text("Matched from the title.").is_none());
+    assert!(app.click(Role::Button, "Add"));
+    let job = app.state().uploads.job.as_ref().expect("a job");
+    assert_eq!(
+        job.playlist.as_ref().map(|p| p.id.as_str()),
+        Some("chpls-1")
+    );
+    app.state_mut().url_started(1, Ok("job-1".into()));
+    let done = crate::api::Job::Done(vec!["chmed-9".into()]);
+    app.state_mut().url_polled(1, Ok(done), Some("ep2".into()));
+    app.render_once();
+    assert!(
+        app.find_text("Added to Sample Channel, in “Mornings”.")
+            .is_some()
+    );
+    // It opens as the playlist's: which video it is the playlist says.
+    assert!(app.click(Role::Button, "Open it"));
+    let PageKind::Media(page) = top(&app) else {
+        panic!("not its page: {:?}", top(&app));
+    };
+    let queue = page.queue.as_ref().expect("the playlist it plays in");
+    assert_eq!(
+        (queue.channel.as_str(), queue.playlist.key.as_str()),
+        ("sample", "pl")
+    );
+    let mut listed = items(1..3);
+    listed[1].media.key = "ep2".into();
+    let page = app.state().top().id;
+    app.state_mut()
+        .queue_loaded(page, Ok(playlist()), Ok(listed));
+    assert_eq!(playing(&app), ("ep2".into(), Some(1)));
+}
+
+#[test]
+fn an_address_goes_into_the_playlist_its_title_names_or_a_new_one() {
+    let mut app = owner_app();
+    app.state_mut().open_upload();
+    let show = Playlist {
+        id: "chpls-2".into(),
+        name: "Some Show".into(),
+        ..playlist()
+    };
+    app.state_mut()
+        .upload_playlists_loaded("chan-1", Ok(vec![playlist(), show]));
+    app.render_once();
+    assert!(click_field(&mut app, 1));
+    assert!(app.type_text("https://example.com/Some.Show.S01E02.1080p.mkv"));
+    shot(&mut app, "upload-address-playlist");
+    let link = |app: &App<State>| {
+        let chosen = app.state().uploads.link_playlist();
+        chosen.map(|p| p.name.clone())
+    };
+    assert_eq!(link(&app).as_deref(), Some("Some Show"));
+    assert!(app.find_text("Matched from the title.").is_some());
+    // The files' playlist is the user's own business.
+    assert!(app.state().uploads.file_playlist().is_none());
+
+    // A new one, named after the series, takes its place.
+    assert!(app.click(Role::Button, "New playlist"));
+    shot(&mut app, "upload-address-new-playlist");
+    assert_eq!(app.state().uploads.new_playlist_name.text(), "Some Show");
+    assert!(app.click(Role::Button, "Create the playlist"));
+    assert!(app.state().uploads.creating_playlist);
+    let made = Playlist {
+        id: "chpls-3".into(),
+        ..Playlist::default()
+    };
+    app.state_mut()
+        .upload_playlist_created("chan-1", "Some Show".into(), Ok(made));
+    app.render_once();
+    let uploads = &app.state().uploads;
+    assert!(!uploads.new_playlist && !uploads.link_playlist_guessed);
+    assert_eq!(
+        uploads.link_playlist().map(|p| p.id.as_str()),
+        Some("chpls-3")
+    );
+    assert!(app.find_text("Matched from the title.").is_none());
+    // Picked, it stays whatever the title becomes.
+    app.state_mut().uploads.name.set_text("Mornings 4");
+    app.state_mut().guess_link_playlist();
+    assert_eq!(
+        app.state().uploads.link_playlist().map(|p| p.id.as_str()),
+        Some("chpls-3")
+    );
 }

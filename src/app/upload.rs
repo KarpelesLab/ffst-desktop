@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use stipple::prelude::*;
 
-use super::{PageKind, State};
-use crate::api::{self, Api, Channel, FromUrl, Job, Uploaded};
+use super::{Loadable, PageKind, State};
+use crate::api::{self, Api, Channel, FromUrl, Job, Playlist, Uploaded, Visibility};
 use crate::titles;
 
 /// How many files are sent at a time, as on the site.
@@ -45,6 +45,9 @@ pub struct Item {
     pub size: u64,
     /// The channel it goes to: the one chosen when it was added.
     pub channel: Channel,
+    /// The playlist of that channel it is put at the end of, if one was
+    /// chosen then.
+    pub playlist: Option<Playlist>,
     pub state: FileState,
     /// Bytes arrived so far.
     pub sent: u64,
@@ -87,13 +90,14 @@ impl Item {
 
 /// What sends a file: the platform, or a stand-in for it in the tests.
 pub trait Uploader: Send + Sync {
-    /// Send the file at `path` to the channel `channel_id`, saying how many
-    /// bytes have arrived as it goes, and stopping early once `cancel` is
-    /// set.
+    /// Send the file at `path` to the channel `channel_id` (and into its
+    /// playlist `playlist`, if any), saying how many bytes have arrived as
+    /// it goes, and stopping early once `cancel` is set.
     fn upload(
         &self,
         api: &Api,
         channel_id: &str,
+        playlist: Option<&str>,
         path: &Path,
         cancel: &AtomicBool,
         sent: Box<dyn Fn(u64) + Send + Sync>,
@@ -107,11 +111,12 @@ impl Uploader for Platform {
         &self,
         api: &Api,
         channel_id: &str,
+        playlist: Option<&str>,
         path: &Path,
         cancel: &AtomicBool,
         sent: Box<dyn Fn(u64) + Send + Sync>,
     ) -> api::Result<Uploaded> {
-        api.upload_media(channel_id, path, cancel, sent)
+        api.upload_media(channel_id, playlist, path, cancel, sent)
     }
 }
 
@@ -133,6 +138,8 @@ pub enum UrlStage {
 pub struct UrlJob {
     /// The channel the video goes to.
     pub channel: Channel,
+    /// The playlist of that channel it is put at the end of.
+    pub playlist: Option<Playlist>,
     pub stage: UrlStage,
 }
 
@@ -148,7 +155,12 @@ impl UrlJob {
             UrlStage::Starting | UrlStage::Waiting => "The download is starting…".into(),
             UrlStage::Fetching => "The download is under way…".into(),
             UrlStage::Processing => "Downloaded; the video is being processed…".into(),
-            UrlStage::Done(_) => format!("Added to {}.", self.channel.name),
+            UrlStage::Done(_) => match &self.playlist {
+                Some(playlist) => {
+                    format!("Added to {}, in “{}”.", self.channel.name, playlist.name)
+                }
+                None => format!("Added to {}.", self.channel.name),
+            },
             UrlStage::Failed(error) => error.clone(),
         }
     }
@@ -158,8 +170,32 @@ impl UrlJob {
 pub struct Uploads {
     /// The files, in the order they were added.
     pub items: Vec<Item>,
-    /// Which of the user's channels new videos go to.
+    /// Which of the user's channels new videos go to (see
+    /// [`State::upload_channels`]).
     pub channel: Select,
+    /// Channels the user may change without their being listed as theirs,
+    /// that an upload was opened for: offered after those.
+    pub extra: Vec<Channel>,
+    /// The playlists of the channel chosen (its id), to put what is added
+    /// at the end of one.
+    pub playlists: Loadable<Vec<Playlist>>,
+    playlists_of: String,
+    /// Which of them the files queued go into, and which the video from
+    /// the address: "No playlist", then `playlists`.
+    pub playlist: Select,
+    pub link_playlist: Select,
+    /// The address's playlist is the app's guess from the title, until
+    /// the user picks one.
+    pub link_playlist_guessed: bool,
+    link_playlist_picked: bool,
+    /// A playlist to choose in both menus once the list is there.
+    wanted: Option<Playlist>,
+    /// The form that makes a playlist for the address's video shows; what
+    /// it holds; the platform is being asked to make it.
+    pub new_playlist: bool,
+    pub new_playlist_name: TextInput,
+    pub new_playlist_visibility: Select,
+    pub creating_playlist: bool,
     /// The system's file dialog is open.
     pub picking: bool,
     /// Files are being dragged over the page.
@@ -194,6 +230,18 @@ impl Default for Uploads {
         Uploads {
             items: Vec::new(),
             channel: Select::new(Some(0)),
+            extra: Vec::new(),
+            playlists: Loadable::Ready(Vec::new()),
+            playlists_of: String::new(),
+            playlist: Select::new(Some(0)),
+            link_playlist: Select::new(Some(0)),
+            link_playlist_guessed: false,
+            link_playlist_picked: false,
+            wanted: None,
+            new_playlist: false,
+            new_playlist_name: TextInput::new(),
+            new_playlist_visibility: Select::new(Some(PRIVATE)),
+            creating_playlist: false,
             picking: false,
             hover: false,
             link: TextInput::new(),
@@ -251,6 +299,56 @@ impl Uploads {
         self.items.iter_mut().find(|i| i.id == id)
     }
 
+    /// The playlist a menu chose, if it chose one.
+    fn chosen(&self, menu: &Select) -> Option<&Playlist> {
+        let at = menu.selected()?.checked_sub(1)?;
+        self.playlists.ready()?.get(at)
+    }
+
+    /// The playlist files queued now go into.
+    pub fn file_playlist(&self) -> Option<&Playlist> {
+        self.chosen(&self.playlist)
+    }
+
+    /// The playlist the video from the address goes into.
+    pub fn link_playlist(&self) -> Option<&Playlist> {
+        self.chosen(&self.link_playlist)
+    }
+
+    /// Where the playlist `id` stands in a menu (none: "No playlist").
+    fn place(&self, id: Option<&str>) -> usize {
+        let playlists = self.playlists.ready().map_or(&[][..], Vec::as_slice);
+        let at = id.and_then(|id| playlists.iter().position(|p| p.id == id));
+        at.map_or(0, |at| at + 1)
+    }
+
+    /// Nothing is chosen of the playlists (any more): another channel's
+    /// are about to be listed.
+    fn forget_playlists(&mut self) {
+        self.playlists = Loadable::Ready(Vec::new());
+        self.playlists_of.clear();
+        self.playlist.set_selected(Some(0));
+        self.link_playlist.set_selected(Some(0));
+        self.link_playlist_guessed = false;
+        self.link_playlist_picked = false;
+        self.wanted = None;
+        self.new_playlist = false;
+    }
+
+    /// A channel has a new name: what is queued for it says so.
+    pub(super) fn channel_renamed(&mut self, channel_id: &str, name: &str) {
+        let items = self.items.iter_mut().map(|i| &mut i.channel);
+        let others = self
+            .extra
+            .iter_mut()
+            .chain(self.job.as_mut().map(|j| &mut j.channel));
+        for channel in items.chain(others) {
+            if channel.id == channel_id {
+                channel.name = name.to_owned();
+            }
+        }
+    }
+
     /// Stop everything and forget it: whoever it was for is gone.
     pub(super) fn forget(&mut self) {
         for item in &self.items {
@@ -260,7 +358,55 @@ impl Uploads {
         self.run.fetch_add(1, Ordering::Relaxed);
         self.job = None;
         self.channel = Select::new(Some(0));
+        self.extra.clear();
+        self.forget_playlists();
     }
+}
+
+/// Where "Private" stands among [`Visibility::ALL`]: what a new playlist
+/// is until its owner says otherwise, as on the site.
+const PRIVATE: usize = 2;
+
+/// A title or a playlist's name as they are compared: in lower case, with
+/// one space for whatever isn't a letter or a digit.
+fn comparable(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars().flat_map(char::to_lowercase) {
+        if c.is_alphanumeric() {
+            out.push(c);
+        } else if !out.is_empty() && !out.ends_with(' ') {
+            out.push(' ');
+        }
+    }
+    out.truncate(out.trim_end().len());
+    out
+}
+
+/// The playlist a video titled `title` most likely belongs to: the one
+/// with the longest name found in the title, so that "Show Season 2" wins
+/// over "Show". As the site guesses it (`AddUrlPage.vue`).
+pub fn matching_playlist<'a>(title: &str, playlists: &'a [Playlist]) -> Option<&'a Playlist> {
+    let title = comparable(title);
+    if title.is_empty() {
+        return None;
+    }
+    let spaced = format!(" {title} ");
+    let mut best: Option<(&Playlist, usize)> = None;
+    for playlist in playlists {
+        let name = comparable(&playlist.name);
+        let length = name.chars().count();
+        if length < 2 || best.is_some_and(|(_, most)| length <= most) {
+            continue;
+        }
+        // As whole words; a name in a script written without spaces is
+        // looked for as it is.
+        let found = spaced.contains(&format!(" {name} "))
+            || (length >= 4 && !name.is_ascii() && title.contains(&name));
+        if found {
+            best = Some((playlist, length));
+        }
+    }
+    best.map(|(playlist, _)| playlist)
 }
 
 impl State {
@@ -273,13 +419,306 @@ impl State {
         if !matches!(self.top().kind, PageKind::Upload) {
             self.push(PageKind::Upload);
         }
+        // (A playlist may have been made since they were last listed.)
+        self.load_upload_playlists(true);
     }
 
-    /// The channel new videos go to: the one chosen among the user's own,
-    /// which is the first of them until another is.
+    /// Open the page to add videos from, on `channel`: one of the user's
+    /// own, or one they may change.
+    pub fn open_upload_to(&mut self, channel: &Channel) {
+        if !self.signed_in() {
+            self.ask_to_sign_in("Sign in to upload videos.");
+            return;
+        }
+        let place = |s: &State| s.upload_channels().iter().position(|c| c.id == channel.id);
+        if place(self).is_none() {
+            self.uploads.extra.push(channel.clone());
+        }
+        if let Some(at) = place(self)
+            && self.uploads.channel.selected() != Some(at)
+        {
+            self.uploads.channel.set_selected(Some(at));
+            self.uploads.forget_playlists();
+        }
+        // Asked for a channel, not for the playlist the page was last
+        // left on: none is chosen, as when the site's dialog opens.
+        let uploads = &mut self.uploads;
+        uploads.playlist.set_selected(Some(0));
+        uploads.link_playlist_picked = false;
+        uploads.wanted = None;
+        self.guess_link_playlist();
+        self.open_upload();
+    }
+
+    /// Open the page to add videos from, on the playlist of page
+    /// `page_id`: what is added goes to its channel, and at its end.
+    pub fn upload_to_playlist(&mut self, page_id: u64) {
+        let Some(page) = self.playlist_of(page_id) else {
+            return;
+        };
+        let (playlist, name) = (page.playlist.clone(), page.channel_name.clone());
+        let id = &playlist.channel_id;
+        // The channel as it is known, else what the playlist says of it.
+        let known = self.upload_channels().into_iter().find(|c| c.id == *id);
+        // (The platform takes a channel's id where its key goes.)
+        let channel = known.cloned().unwrap_or_else(|| Channel {
+            id: id.clone(),
+            key: id.clone(),
+            name,
+            ..Channel::default()
+        });
+        if !self.owns(&channel.id) {
+            self.toast("This playlist isn't yours to add to.", ToastKind::Error);
+            return;
+        }
+        self.open_upload_to(&channel);
+        self.uploads.wanted = Some(playlist);
+        self.uploads.link_playlist_picked = true;
+        self.uploads.link_playlist_guessed = false;
+        self.choose_wanted_playlist();
+    }
+
+    /// The channels videos can be added to: the user's own, then those
+    /// an upload was opened for besides.
+    pub fn upload_channels(&self) -> Vec<&Channel> {
+        let mine = self.mine.ready().map_or(&[][..], Vec::as_slice);
+        let extra = self.uploads.extra.iter();
+        let extra = extra.filter(|c| mine.iter().all(|m| m.id != c.id));
+        mine.iter().chain(extra).collect()
+    }
+
+    /// The channel new videos go to: the one chosen among
+    /// [`upload_channels`](Self::upload_channels), which is the first of
+    /// them until another is.
     pub fn upload_channel(&self) -> Option<&Channel> {
-        let mine = self.mine.ready()?;
-        mine.get(self.uploads.channel.selected().unwrap_or(0))
+        let at = self.uploads.channel.selected().unwrap_or(0);
+        self.upload_channels().get(at).copied()
+    }
+
+    // ---- The playlist to add to -------------------------------------------
+
+    /// The channel menu chose: its playlists are the ones to choose from.
+    pub fn upload_channel_chosen(&mut self) {
+        self.uploads.forget_playlists();
+        self.load_upload_playlists(false);
+    }
+
+    /// List the playlists of the channel chosen, unless they are (or,
+    /// `again`, even so: what is chosen stays chosen).
+    pub(super) fn load_upload_playlists(&mut self, again: bool) {
+        if !self
+            .pages
+            .iter()
+            .any(|p| matches!(p.kind, PageKind::Upload))
+        {
+            return;
+        }
+        let Some(channel) = self.upload_channel().map(|c| c.id.clone()) else {
+            return;
+        };
+        let uploads = &mut self.uploads;
+        let listed = uploads.playlists_of == channel;
+        if listed && !again && !matches!(uploads.playlists, Loadable::Failed(_)) {
+            return;
+        }
+        if !listed {
+            uploads.playlists = Loadable::Loading;
+            uploads.playlists_of = channel.clone();
+        }
+        let id = channel.clone();
+        self.run(
+            move |api| api.all_playlists(&id),
+            move |s, result| s.upload_playlists_loaded(&channel, result),
+        );
+    }
+
+    pub(crate) fn upload_playlists_loaded(
+        &mut self,
+        channel_id: &str,
+        result: api::Result<Vec<Playlist>>,
+    ) {
+        let uploads = &mut self.uploads;
+        if uploads.playlists_of != channel_id {
+            return;
+        }
+        let id = |playlist: Option<&Playlist>| playlist.map(|p| p.id.clone());
+        let (files, link) = (id(uploads.file_playlist()), id(uploads.link_playlist()));
+        match result {
+            Ok(playlists) => uploads.playlists = Loadable::Ready(playlists),
+            // The list as it was still shows.
+            Err(_) if uploads.playlists.ready().is_some() => {}
+            Err(e) => uploads.playlists = Loadable::Failed(e.message),
+        }
+        let (files, link) = (
+            uploads.place(files.as_deref()),
+            uploads.place(link.as_deref()),
+        );
+        uploads.playlist.set_selected(Some(files));
+        uploads.link_playlist.set_selected(Some(link));
+        self.choose_wanted_playlist();
+        self.guess_link_playlist();
+    }
+
+    /// Choose the playlist an upload was opened for, in both menus, once
+    /// there is a list to choose it in. One the list doesn't hold (it
+    /// lists a hundred) is put in front of it.
+    fn choose_wanted_playlist(&mut self) {
+        let uploads = &mut self.uploads;
+        let Some(wanted) = uploads.wanted.take() else {
+            return;
+        };
+        let of_channel = uploads.playlists_of == wanted.channel_id;
+        let Some(playlists) = uploads.playlists.ready_mut().filter(|_| of_channel) else {
+            uploads.wanted = Some(wanted);
+            return;
+        };
+        if playlists.iter().all(|p| p.id != wanted.id) {
+            playlists.insert(0, wanted.clone());
+        }
+        let at = uploads.place(Some(&wanted.id));
+        uploads.playlist.set_selected(Some(at));
+        uploads.link_playlist.set_selected(Some(at));
+    }
+
+    /// The user picked the address's playlist: it is theirs to keep.
+    pub fn link_playlist_chosen(&mut self) {
+        self.uploads.link_playlist_picked = true;
+        self.uploads.link_playlist_guessed = false;
+    }
+
+    /// The title changed (or the playlists arrived): the address's
+    /// playlist is the one the title names, until the user picks one.
+    pub fn guess_link_playlist(&mut self) {
+        let uploads = &mut self.uploads;
+        if uploads.link_playlist_picked {
+            return;
+        }
+        let playlists = uploads.playlists.ready().map_or(&[][..], Vec::as_slice);
+        let guess = matching_playlist(uploads.name.text(), playlists).map(|p| p.id.clone());
+        let at = uploads.place(guess.as_deref());
+        uploads.link_playlist.set_selected(Some(at));
+        uploads.link_playlist_guessed = guess.is_some();
+    }
+
+    /// Show the form that makes a playlist for the address's video, named
+    /// after the series its title says it is of; or put it away.
+    pub fn set_new_upload_playlist(&mut self, open: bool) {
+        let uploads = &mut self.uploads;
+        if uploads.creating_playlist {
+            return;
+        }
+        if open {
+            let guess = titles::series_name(uploads.name.text());
+            uploads.new_playlist_name.set_text(guess);
+            uploads.new_playlist_visibility.set_selected(Some(PRIVATE));
+        }
+        uploads.new_playlist = open;
+    }
+
+    /// Make the playlist the form names, in the channel chosen.
+    pub fn create_upload_playlist(&mut self) {
+        let Some(channel) = self.upload_channel().map(|c| c.id.clone()) else {
+            return;
+        };
+        let uploads = &mut self.uploads;
+        let name = uploads.new_playlist_name.text().trim().to_owned();
+        if name.is_empty() || uploads.creating_playlist || !uploads.new_playlist {
+            return;
+        }
+        let chosen = uploads.new_playlist_visibility.selected();
+        let visibility = Visibility::ALL[chosen.unwrap_or(PRIVATE).min(PRIVATE)];
+        uploads.creating_playlist = true;
+        let (id, called) = (channel.clone(), name.clone());
+        self.run(
+            move |api| api.create_playlist(&id, &called, visibility),
+            move |s, made| s.upload_playlist_created(&channel, name, made),
+        );
+    }
+
+    /// The platform made the playlist (or didn't): it is the one the
+    /// address's video goes into.
+    pub(crate) fn upload_playlist_created(
+        &mut self,
+        channel_id: &str,
+        name: String,
+        made: api::Result<Playlist>,
+    ) {
+        let uploads = &mut self.uploads;
+        uploads.creating_playlist = false;
+        let mut playlist = match made {
+            Ok(playlist) if !playlist.id.is_empty() => playlist,
+            Ok(_) => {
+                self.toast("The playlist couldn't be made.", ToastKind::Error);
+                return;
+            }
+            Err(e) => {
+                self.toast(e.message, ToastKind::Error);
+                return;
+            }
+        };
+        // (What the platform answers may not name it as the lists do.)
+        playlist.name = name;
+        playlist.channel_id = channel_id.to_owned();
+        if uploads.playlists_of == channel_id {
+            let files = uploads.file_playlist().map(|p| p.id.clone());
+            let id = playlist.id.clone();
+            match uploads.playlists.ready_mut() {
+                Some(playlists) => playlists.insert(0, playlist),
+                None => uploads.playlists = Loadable::Ready(vec![playlist]),
+            }
+            let (files, link) = (uploads.place(files.as_deref()), uploads.place(Some(&id)));
+            uploads.playlist.set_selected(Some(files));
+            uploads.link_playlist.set_selected(Some(link));
+            uploads.new_playlist = false;
+            self.link_playlist_chosen();
+        }
+        self.channel_playlists_changed(channel_id);
+    }
+
+    /// List again the playlists of the channel pages open on the channel
+    /// `channel_id`: it has one more, or one of them has one more video.
+    fn channel_playlists_changed(&mut self, channel_id: &str) {
+        let of_channel = |c: &Channel| c.id == channel_id;
+        let pages = self.pages.iter().filter_map(|page| match &page.kind {
+            PageKind::Channel(p) if p.playlists.is_some() => {
+                (p.channel.ready().is_some_and(of_channel)).then_some((page.id, p.tab))
+            }
+            _ => None,
+        });
+        for (id, tab) in pages.collect::<Vec<_>>() {
+            if let Some(PageKind::Channel(p)) = self.page_mut(id).map(|p| &mut p.kind) {
+                p.playlists = None;
+            }
+            self.set_channel_tab(id, tab);
+        }
+    }
+
+    /// A video was added to the channel `channel_id` (and to its playlist
+    /// `playlist`): the pages open that list what the channel or the
+    /// playlist holds are read again.
+    fn upload_landed(&mut self, channel_id: &str, playlist: Option<&str>) {
+        let ids: Vec<u64> = self.pages.iter().map(|p| p.id).collect();
+        for id in ids {
+            match self.page_mut(id).map(|p| &mut p.kind) {
+                Some(PageKind::Channel(p))
+                    if p.channel.ready().is_some_and(|c| c.id == channel_id) =>
+                {
+                    // Its owner's list starts over; shown, it loads now.
+                    let all = &p.owner.all;
+                    if all.page > 0 || all.loading || all.error.is_some() {
+                        p.owner.start_over();
+                    }
+                    self.load_owner(id);
+                }
+                Some(PageKind::Playlist(p)) if playlist == Some(p.playlist.id.as_str()) => {
+                    self.load_playlist(id);
+                }
+                _ => {}
+            }
+        }
+        if playlist.is_some() {
+            self.channel_playlists_changed(channel_id);
+        }
     }
 
     // ---- Files ----------------------------------------------------------
@@ -346,6 +785,7 @@ impl State {
             self.toast("Choose a channel to upload to first.", ToastKind::Info);
             return;
         };
+        let playlist = self.uploads.file_playlist().cloned();
         let name = |path: &Path| {
             path.file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -372,6 +812,7 @@ impl State {
                 path,
                 size,
                 channel: channel.clone(),
+                playlist: playlist.clone(),
                 state: FileState::Queued,
                 sent: 0,
                 started: false,
@@ -471,6 +912,7 @@ impl State {
             };
             let (id, attempt) = (item.id, item.attempt);
             let (path, channel) = (item.path.clone(), item.channel.id.clone());
+            let playlist = item.playlist.as_ref().map(|p| p.id.clone());
             let cancel = item.cancel.clone();
             let (api, uploader) = (self.api.clone(), self.uploads.uploader.clone());
             std::thread::spawn(move || {
@@ -478,7 +920,8 @@ impl State {
                 let sent = Box::new(move |sent| {
                     news.update(move |s| s.upload_progress(id, attempt, sent));
                 });
-                let result = uploader.upload(&api, &channel, &path, &cancel, sent);
+                let playlist = playlist.as_deref();
+                let result = uploader.upload(&api, &channel, playlist, &path, &cancel, sent);
                 handle.update(move |s| s.upload_finished(id, attempt, result));
             });
         }
@@ -510,6 +953,9 @@ impl State {
                 item.state = FileState::Done;
                 item.sent = item.size;
                 item.media = Some(media);
+                let channel = item.channel.id.clone();
+                let playlist = item.playlist.as_ref().map(|p| p.id.clone());
+                self.upload_landed(&channel, playlist.as_deref());
                 // Wherever the user went meanwhile.
                 if !matches!(self.top().kind, PageKind::Upload) {
                     let name = self.uploads.item_mut(id).map(|i| i.name.clone());
@@ -554,6 +1000,7 @@ impl State {
         }
         uploads.guessed = titles::name_from_url(uploads.link.text());
         uploads.name.set_text(uploads.guessed.clone());
+        self.guess_link_playlist();
     }
 
     /// Whether the address typed can be given to the platform now.
@@ -573,15 +1020,18 @@ impl State {
             return;
         };
         let uploads = &mut self.uploads;
+        let playlist = uploads.link_playlist().cloned();
         let from = FromUrl {
             url: uploads.link.text().trim().to_owned(),
             name: uploads.name.text().trim().to_owned(),
             description: uploads.description.text().trim().to_owned(),
+            playlist: playlist.as_ref().map(|p| p.id.clone()),
         };
         let run = uploads.run.fetch_add(1, Ordering::Relaxed) + 1;
         let channel_id = channel.id.clone();
         uploads.job = Some(UrlJob {
             channel,
+            playlist,
             stage: UrlStage::Starting,
         });
         self.run(
@@ -659,12 +1109,18 @@ impl State {
             Err(e) => UrlStage::Failed(format!("The download couldn't be followed: {e}")),
         };
         if matches!(job.stage, UrlStage::Done(_)) {
-            // The form is for the next one.
+            let channel = job.channel.id.clone();
+            let playlist = job.playlist.as_ref().map(|p| p.id.clone());
+            // The form is for the next one: in the playlist the user
+            // picked, if they did.
             let uploads = &mut self.uploads;
             uploads.link.clear();
             uploads.name.clear();
             uploads.description.clear();
             uploads.guessed.clear();
+            uploads.new_playlist = false;
+            self.guess_link_playlist();
+            self.upload_landed(&channel, playlist.as_deref());
         }
     }
 
@@ -674,10 +1130,17 @@ impl State {
             return;
         };
         let channel = job.channel.key.clone();
+        // In the playlist it was added to, as the site opens it.
+        let playlist = job.playlist.as_ref().map(|p| p.key.clone());
         match &job.stage {
             UrlStage::Done(Some(key)) => {
                 let key = key.clone();
-                self.open_media_at(channel, key);
+                // (A key all of digits would be read as a place in it.)
+                let named = !key.bytes().all(|b| b.is_ascii_digit());
+                match playlist.filter(|p| named && !p.is_empty() && !channel.is_empty()) {
+                    Some(playlist) => self.open_playlist_item_at(channel, playlist, key),
+                    None => self.open_media_at(channel, key),
+                }
             }
             UrlStage::Done(None) => self.open_channel(channel),
             _ => {}
@@ -1111,5 +1574,265 @@ mod tests {
         assert_eq!(stage(&s), &UrlStage::Done(None));
         s.open_added();
         assert!(matches!(&s.top().kind, PageKind::Channel(p) if p.key == "mine1"));
+    }
+
+    // ---- Playlists, and the pages that list what was added -----------------
+
+    fn playlist(n: u32, name: &str) -> Playlist {
+        Playlist {
+            id: format!("chpls-{n}"),
+            channel_id: "chan-1".into(),
+            key: format!("pl{n}"),
+            name: name.into(),
+            ..Playlist::default()
+        }
+    }
+
+    /// On the Upload page, the first channel's playlists listed.
+    fn with_playlists() -> State {
+        let mut s = state();
+        s.open_upload();
+        assert_eq!(s.uploads.playlists, Loadable::Loading);
+        let all = vec![
+            playlist(1, "Show"),
+            playlist(2, "Show Season 2"),
+            playlist(3, "夜の番組"),
+        ];
+        s.upload_playlists_loaded("chan-1", Ok(all));
+        s
+    }
+
+    #[test]
+    fn the_playlist_a_title_names_is_the_longest_found_in_it() {
+        let all = [
+            playlist(1, "Show"),
+            playlist(2, "Show Season 2"),
+            playlist(3, "夜の番組"),
+            playlist(4, "X"),
+        ];
+        let named = |title: &str| matching_playlist(title, &all).map(|p| p.id.as_str());
+        assert_eq!(named("Show - 03"), Some("chpls-1"));
+        assert_eq!(named("[Group] SHOW.season_2 - 03"), Some("chpls-2"));
+        // Whole words only, and a name of one letter names nothing.
+        assert_eq!(named("Showdown X 3"), None);
+        // Scripts written without spaces are looked for as they are.
+        assert_eq!(named("夜の番組第3話"), Some("chpls-3"));
+        assert_eq!(named(""), None);
+        assert_eq!(named("---"), None);
+    }
+
+    #[test]
+    fn files_go_into_the_playlist_chosen_when_they_were_queued() {
+        let mut s = with_playlists();
+        queue(&mut s, &["a"]);
+        s.uploads.playlist.set_selected(Some(2));
+        queue(&mut s, &["b"]);
+        let into = |s: &State, name: &str| item(s, name).playlist.as_ref().map(|p| p.id.clone());
+        assert_eq!(into(&s, "a"), None);
+        assert_eq!(into(&s, "b").as_deref(), Some("chpls-2"));
+
+        // Listed again (the page was opened again), what was chosen stays
+        // chosen wherever it now stands; gone, nothing is.
+        s.upload_playlists_loaded("chan-1", Ok(vec![playlist(9, "New"), playlist(2, "S2")]));
+        assert_eq!(
+            s.uploads.file_playlist().map(|p| p.name.as_str()),
+            Some("S2")
+        );
+        s.upload_playlists_loaded("chan-1", Err(api::Error::new("No network")));
+        assert_eq!(
+            s.uploads.file_playlist().map(|p| p.name.as_str()),
+            Some("S2")
+        );
+        s.upload_playlists_loaded("chan-1", Ok(vec![playlist(9, "New")]));
+        assert!(s.uploads.file_playlist().is_none());
+        // Another channel's answer isn't this one's.
+        s.upload_playlists_loaded("chan-2", Ok(Vec::new()));
+        assert_eq!(s.uploads.playlists.ready().map(Vec::len), Some(1));
+
+        // Another channel: its own playlists, and none chosen.
+        s.uploads.playlist.set_selected(Some(1));
+        s.uploads.channel.set_selected(Some(1));
+        s.upload_channel_chosen();
+        assert_eq!(s.uploads.playlists, Loadable::Loading);
+        assert!(s.uploads.file_playlist().is_none());
+        s.upload_playlists_loaded("chan-1", Ok(vec![playlist(1, "Late")]));
+        assert_eq!(s.uploads.playlists, Loadable::Loading);
+    }
+
+    #[test]
+    fn an_address_goes_into_the_playlist_guessed_picked_or_made() {
+        let mut s = with_playlists();
+        s.uploads
+            .link
+            .set_text("https://example.com/Show.Season.2.E03.1080p.mkv");
+        s.upload_link_changed();
+        assert_eq!(s.uploads.name.text(), "Show Season 2 E03");
+        assert_eq!(
+            s.uploads.link_playlist().map(|p| p.id.as_str()),
+            Some("chpls-2")
+        );
+        assert!(s.uploads.link_playlist_guessed);
+        s.add_from_url();
+        let job = s.uploads.job.as_ref().unwrap();
+        assert_eq!(
+            job.playlist.as_ref().map(|p| p.id.as_str()),
+            Some("chpls-2")
+        );
+        s.url_started(1, Ok("job-1".into()));
+        s.url_polled(1, Ok(Job::Done(vec!["chmed-1".into()])), Some("e03".into()));
+        assert_eq!(
+            s.uploads.job.as_ref().unwrap().status(),
+            "Added to My channel 1, in “Show Season 2”."
+        );
+        // The form is empty again: nothing to guess from.
+        assert!(s.uploads.link_playlist().is_none() && !s.uploads.link_playlist_guessed);
+        // It opens in its playlist.
+        s.open_added();
+        let PageKind::Media(page) = &s.top().kind else {
+            panic!("not its page: {:?}", s.top().kind);
+        };
+        assert_eq!(
+            page.queue.as_ref().map(|q| q.playlist.key.as_str()),
+            Some("pl2")
+        );
+        s.back();
+
+        // A new one, named after the series, private unless said.
+        s.uploads.name.set_text("Other Thing - 01");
+        s.guess_link_playlist();
+        assert!(s.uploads.link_playlist().is_none());
+        s.set_new_upload_playlist(true);
+        assert_eq!(s.uploads.new_playlist_name.text(), "Other Thing");
+        s.create_upload_playlist();
+        assert!(s.uploads.creating_playlist);
+        // Refused: the form stays.
+        s.upload_playlist_created("chan-1", "Other Thing".into(), Err(api::Error::new("No.")));
+        assert!(s.uploads.new_playlist && !s.uploads.creating_playlist);
+        s.upload_playlist_created("chan-1", "Other Thing".into(), Ok(Playlist::default()));
+        assert!(s.uploads.new_playlist);
+        let made = Playlist {
+            id: "chpls-7".into(),
+            ..Playlist::default()
+        };
+        s.upload_playlist_created("chan-1", "Other Thing".into(), Ok(made));
+        assert!(!s.uploads.new_playlist);
+        let chosen = s.uploads.link_playlist().unwrap();
+        assert_eq!(
+            (chosen.id.as_str(), chosen.name.as_str()),
+            ("chpls-7", "Other Thing")
+        );
+        // The user's from now on, whatever the title says.
+        s.uploads.name.set_text("Show - 04");
+        s.guess_link_playlist();
+        assert_eq!(
+            s.uploads.link_playlist().map(|p| p.id.as_str()),
+            Some("chpls-7")
+        );
+        s.link_playlist_chosen();
+        assert!(!s.uploads.link_playlist_guessed);
+    }
+
+    #[test]
+    fn an_upload_opens_on_the_channel_it_was_asked_for() {
+        let mut s = state();
+        s.open_upload_to(&channel(2));
+        assert!(matches!(s.top().kind, PageKind::Upload));
+        assert_eq!(s.upload_channel().map(|c| c.id.as_str()), Some("chan-2"));
+        // Asked for again, the playlist it was left on isn't kept.
+        s.upload_playlists_loaded("chan-2", Ok(vec![playlist(1, "Show")]));
+        s.uploads.playlist.set_selected(Some(1));
+        s.uploads.link_playlist.set_selected(Some(1));
+        s.link_playlist_chosen();
+        s.back();
+        s.open_upload_to(&channel(2));
+        assert!(s.uploads.file_playlist().is_none() && s.uploads.link_playlist().is_none());
+        assert_eq!(s.uploads.playlists.ready().map(Vec::len), Some(1));
+        s.back();
+        // One the user may change without its being listed as theirs is
+        // offered after those that are.
+        let other = channel(7);
+        s.open_upload_to(&other);
+        s.open_upload_to(&other);
+        assert_eq!(s.upload_channels().len(), 3);
+        assert_eq!(s.upload_channel().map(|c| c.id.as_str()), Some("chan-7"));
+        queue(&mut s, &["a"]);
+        assert_eq!(s.uploads.items[0].channel.id, "chan-7");
+        // Its new name reaches what is queued for it.
+        s.uploads.channel_renamed("chan-7", "Renamed");
+        assert_eq!(s.uploads.items[0].channel.name, "Renamed");
+        assert_eq!(s.upload_channel().map(|c| c.name.as_str()), Some("Renamed"));
+    }
+
+    #[test]
+    fn an_upload_to_a_playlist_chooses_it_once_listed() {
+        let mut s = state();
+        let mut of = playlist(4, "Mornings");
+        of.channel_id = "chan-2".into();
+        s.open_playlist(of.clone(), "My channel 2".into());
+        let page = s.top().id;
+        s.upload_to_playlist(page);
+        assert!(matches!(s.top().kind, PageKind::Upload));
+        assert_eq!(s.upload_channel().map(|c| c.id.as_str()), Some("chan-2"));
+        assert!(s.uploads.file_playlist().is_none());
+        // The list doesn't hold it (it lists a hundred): it is put there.
+        s.upload_playlists_loaded("chan-2", Ok(vec![playlist(1, "Show")]));
+        let id = |p: Option<&Playlist>| p.map(|p| p.id.clone());
+        assert_eq!(id(s.uploads.file_playlist()).as_deref(), Some("chpls-4"));
+        assert_eq!(id(s.uploads.link_playlist()).as_deref(), Some("chpls-4"));
+        // A title that names another doesn't move it.
+        s.uploads.name.set_text("Show 3");
+        s.guess_link_playlist();
+        assert_eq!(id(s.uploads.link_playlist()).as_deref(), Some("chpls-4"));
+
+        // Somebody else's playlist: no.
+        let mut theirs = of;
+        theirs.channel_id = "chan-9".into();
+        s.open_playlist(theirs, "Theirs".into());
+        let page = s.top().id;
+        s.upload_to_playlist(page);
+        assert!(matches!(s.top().kind, PageKind::Playlist(_)));
+    }
+
+    #[test]
+    fn a_video_that_arrived_shows_in_the_owners_list() {
+        use crate::app::ChannelTab;
+        let mut s = state();
+        s.manage_channel("mine1");
+        let page = s.top().id;
+        if let Some(PageKind::Channel(p)) = s.page_mut(page).map(|p| &mut p.kind) {
+            p.channel = Loadable::Ready(channel(1));
+        }
+        s.load_owner(page);
+        let listed = api::Page {
+            items: vec![api::Media::default()],
+            pages: 1,
+            total: 1,
+        };
+        s.all_loaded(page, 0, Ok(listed));
+        let all = |s: &State| match s.pages.iter().find(|p| p.id == page).map(|p| &p.kind) {
+            Some(PageKind::Channel(p)) => (p.owner.all.items.len(), p.owner.all.loading),
+            _ => unreachable!(),
+        };
+        assert_eq!(all(&s), (1, false));
+
+        s.open_upload();
+        queue(&mut s, &["a", "b"]);
+        s.start_uploads();
+        // One that failed changes nothing.
+        finish(&mut s, "b", Err(api::Error::new("No.")));
+        assert_eq!(all(&s), (1, false));
+        finish(&mut s, "a", uploaded("a"));
+        assert_eq!(all(&s), (0, true));
+
+        // On another tab, the list waits to be shown to load again.
+        s.all_loaded(page, 1, Ok(api::Page::default()));
+        s.set_owner_tab(page, ChannelTab::Videos);
+        s.uploads.link.set_text("https://example.com/clip.mp4");
+        s.add_from_url();
+        s.url_started(1, Ok("job-1".into()));
+        s.url_polled(1, Ok(Job::Done(vec!["chmed-2".into()])), None);
+        assert_eq!(all(&s), (0, false));
+        s.set_owner_tab(page, ChannelTab::All);
+        assert_eq!(all(&s), (0, true));
     }
 }
