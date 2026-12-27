@@ -69,28 +69,51 @@ software.
 
 - **Quality** is "Auto" unless you pick one: the smallest rendition that
   fills the picture's box, within what the connection carried for the last
-  segments. A choice applies from the next segment on.
+  segments. A choice applies from the next segment on. Signed in, a video
+  opens at your preferences' playback quality: low is the tallest
+  rendition up to 360p, medium up to 720p, high the tallest there is.
+- **Speed**: 0.75x, 1x, 1.25x or 1.5x, kept from one video to the next.
+- **Chapters**, where a video's publisher marked them: coloured and
+  marked along the seek bar, the one playing named after the time. An
+  opening or an ending has a Skip button in the picture's corner (past
+  openings that follow one another, past the next episode's summary, or to
+  the next video of a playlist when the ending is all that is left), and a
+  video that opens on its publisher's logo starts after it. Signed in,
+  your preferences' "Skip Intro/Outro" takes you past them without
+  asking: always, never, or in a playlist from its second video on.
+- **The seek bar** shows the moment under the pointer: its time, its
+  chapter, and its picture where the video has preview pictures.
+- **In a playlist**, the next video starts when one ends unless your
+  preferences' "Autoplay Next" says to ask (a Next Episode button stands
+  over the video that ended) or never.
 - **Keys**, with the picture focused (click it): Space or K plays and
   pauses, Left and Right move 5 seconds, Up and Down change the volume, M
-  silences, C turns the subtitles off and on, F and Escape are for the
-  whole screen.
+  silences, C turns the subtitles off and on, A goes round the sounds, F
+  and Escape are for the whole screen.
+- **The system's media controls** (the panel's player, the keyboard's
+  media keys, a headset) show the video on the page showing, with its
+  channel and its picture, and play, pause, seek and, in a playlist, go to
+  the next and the one before.
 - **Stats for nerds**, from a right click on the picture: the rendition,
-  which decoder takes it (the GPU's or software), the sound, what is
-  fetched ahead and the connection's measured speed, with a button to copy
-  them.
+  which decoder takes it (the GPU's or software), the sound and which of
+  the stream's it is, the speed, the chapter, what is fetched ahead and
+  the connection's measured speed, with a button to copy them.
 - **Subtitles** show where a video has them, unless you turned them off:
   ASS ones as they are typeset, in the fonts that come with the video,
-  and SRT ones. Picture subtitles (PGS, VobSub) aren't shown.
+  and SRT ones. Picture subtitles (PGS, VobSub) aren't shown. Turned on
+  again, they are the track you picked, else the one your languages ask
+  for.
 - **Languages**, signed in with some in your preferences: the sound is
   the first of them the video has, and the subtitles the first of those
   you read that it has; none over sound in a language you set to sound
   only, and none when it has yours in no language. Without (or signed
-  out), the stream's own sound and the first subtitles.
+  out), the stream's own sound and the first subtitles. A stream with
+  several sounds has a menu of them: the one chosen plays from the next
+  segment on (a few seconds), and the subtitles follow it unless you
+  picked a track.
 
 Not played: live streams, MPEG-TS segments, byte-range playlists and
 encrypted streams (the page says which, and "Open on ff.st" is beside it).
-Choosing another audio language while it plays, chapters and the seek
-bar's preview pictures aren't there yet.
 
 ### Known
 
@@ -149,7 +172,9 @@ render, as PNGs.
 | `src/auth.rs` | signing in, and keeping the token |
 | `src/images.rs` | pictures from the network: fetched and decoded on worker threads, cached |
 | `src/hls.rs` | reading HLS playlists |
-| `src/player.rs` | a stream playing: choosing the rendition, fetching and feeding segments |
+| `src/player.rs` | a stream playing: choosing the rendition and the sound, fetching and feeding segments |
+| `src/timeline.rs` | what stands along a video: its chapters, what is skipped, its preview pictures |
+| `src/app/playback.rs` | playing a page's video: its controls, its subtitles, the system's media controls |
 | `src/app.rs` | the state: the pages open, what each has loaded, who is signed in (`src/app/playlists.rs`: playlists) |
 | `src/route.rs` | addresses on the site, and the pages they lead to |
 | `src/titles.rs` | a video's title out of a file's or a link's name |
