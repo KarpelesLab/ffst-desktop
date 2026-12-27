@@ -20,6 +20,11 @@ use crate::route::{self, Route};
 
 mod channels;
 pub use channels::{MinePage, Owner};
+mod preferences;
+
+#[cfg(test)]
+pub use preferences::Preferences;
+pub use preferences::{PreferencesPage, Setting};
 
 /// The search field's key, to give it the keyboard by.
 pub const SEARCH_FIELD: &str = "search";
@@ -193,8 +198,9 @@ impl MediaPage {
     }
 }
 
-/// A video opened, with the subtitle tracks and the fonts of its media.
-type Playing = (Player, Vec<api::Subtitle>, Vec<String>);
+/// A video opened, with the subtitle tracks and the fonts of its media,
+/// and which of the tracks the viewer's languages ask for.
+type Playing = (Player, Vec<api::Subtitle>, Vec<String>, Option<usize>);
 
 /// A subtitle track read, as the video takes it.
 enum Loaded {
@@ -274,6 +280,7 @@ pub enum PageKind {
     Following(FollowingPage),
     /// The signed-in user's own channels.
     Mine(MinePage),
+    Preferences(PreferencesPage),
 }
 
 /// A page on the navigation stack.
@@ -607,6 +614,7 @@ impl State {
             PageKind::Playlist(p) => Some(p.playlist.key.as_str()),
             PageKind::Following(_) => Some("Following"),
             PageKind::Mine(_) => Some("My channels"),
+            PageKind::Preferences(_) => Some("Preferences"),
         };
         match page {
             Some(page) if !page.is_empty() => format!("{page} - FF.ST"),
@@ -813,6 +821,7 @@ impl State {
                 self.load_following(page_id);
             }
             PageKind::Mine(_) => self.refresh_mine(),
+            PageKind::Preferences(_) => self.load_preferences(page_id),
         }
     }
 
@@ -866,6 +875,7 @@ impl State {
             }
             PageKind::Following(_) => self.load_following(id),
             PageKind::Mine(_) => self.refresh_mine(),
+            PageKind::Preferences(_) => self.load_preferences(id),
         }
     }
 
@@ -998,6 +1008,9 @@ impl State {
         if !self.signed_in() {
             self.pages
                 .retain(|p| !matches!(p.kind, PageKind::Following(_) | PageKind::Mine(_)));
+            // Nor can their preferences.
+            self.pages
+                .retain(|p| !matches!(p.kind, PageKind::Preferences(_)));
         }
         let ids: Vec<u64> = self.pages.iter().map(|p| p.id).collect();
         for id in ids {
@@ -1199,6 +1212,12 @@ impl State {
             move |api| {
                 let watch = api.watch(&channel, &key, adult)?;
                 let files = (watch.subtitles.clone(), watch.fonts.clone());
+                // Nobody's languages are nobody's: the stream's own sound,
+                // and the first subtitles.
+                let languages = match api.signed_in() {
+                    true => watch.languages.clone(),
+                    false => Vec::new(),
+                };
                 let start = resume.unwrap_or(Duration::from_secs_f64(watch.position.max(0.0)));
                 let report = {
                     let api = api.clone();
@@ -1219,13 +1238,15 @@ impl State {
                     box_height,
                     volume,
                     muted,
+                    languages: api::sound_languages(&languages),
                     speed,
                     notify: Box::new(move || handle.update(|_| {})),
                     report: Box::new(report),
                 };
                 let player =
                     Player::open(&watch.stream, start, options).map_err(api::Error::new)?;
-                Ok((player, files.0, files.1))
+                let subtitle = api::subtitle_for(&languages, player.sound_language(), &files.0);
+                Ok((player, files.0, files.1, subtitle))
             },
             move |s, result| s.playback_ready(page_id, result),
         );
@@ -1239,13 +1260,13 @@ impl State {
             return;
         };
         p.playback = match result {
-            Ok((player, subtitles, fonts)) => {
+            Ok((player, subtitles, fonts, subtitle)) => {
                 if showing {
                     player.video.play();
                 }
                 // Subtitles show unless the viewer turned them off: the
-                // first track, as the platform orders them.
-                let first = usize::from(!subtitles.is_empty() && !subtitles_off);
+                // track their languages ask for (see `api::subtitle_for`).
+                let first = subtitle.filter(|_| !subtitles_off).map_or(0, |i| i + 1);
                 p.subtitle.set_selected(Some(first));
                 p.subtitles = subtitles;
                 p.fonts = fonts;

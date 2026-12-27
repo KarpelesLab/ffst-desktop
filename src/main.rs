@@ -59,6 +59,7 @@ fn menu(state: &State) -> MenuBar<State> {
         true => Menu::new("&Account")
             .item(MenuItem::new("&Following", State::open_following))
             .item(MenuItem::new("My &channels", State::open_mine))
+            .item(MenuItem::new("&Preferences", State::open_preferences))
             .separator()
             .item(MenuItem::new("Sign &out", State::sign_out)),
         false => Menu::new("&Account").item(MenuItem::new("Sign &in", State::sign_in)),

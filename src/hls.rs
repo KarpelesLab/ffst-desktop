@@ -88,6 +88,19 @@ impl Master {
                 .unwrap_or(first),
         )
     }
+
+    /// The sound that goes with `variant` for someone who listens in
+    /// `languages`, the preferred first: of its group, the one in the
+    /// first of them the group has; in none (or with none to go by), the
+    /// one [`sound_for`](Self::sound_for) gives.
+    pub fn sound_in(&self, variant: &Variant, languages: &[String]) -> Option<&Sound> {
+        let group = variant.audio.as_deref()?;
+        let of_group = self.sounds.iter().filter(|s| s.group == group);
+        let spoken = of_group.clone().map(|s| s.language.as_deref());
+        crate::api::preferred_track(languages, spoken)
+            .and_then(|i| of_group.clone().nth(i))
+            .or_else(|| self.sound_for(variant))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -412,5 +425,26 @@ https://elsewhere.example/174.m4s
             resolve("https://a.example/x/y.m3u8", "http://b.example/z"),
             "http://b.example/z"
         );
+    }
+
+    #[test]
+    fn the_sound_follows_the_languages_listened_in() {
+        let text = "#EXTM3U\n\
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"Japanese\",LANGUAGE=\"jpn\",DEFAULT=YES,URI=\"ja.m3u8\"\n\
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"English\",LANGUAGE=\"en\",URI=\"en.m3u8\"\n\
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"b\",NAME=\"Deutsch\",LANGUAGE=\"de\",URI=\"de.m3u8\"\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=1,AUDIO=\"a\"\nv.m3u8\n";
+        let master = master(text, BASE).unwrap();
+        let variant = &master.variants[0];
+        let name = |languages: &[&str]| {
+            let languages: Vec<String> = languages.iter().map(|l| l.to_string()).collect();
+            master.sound_in(variant, &languages).unwrap().name.clone()
+        };
+        assert_eq!(name(&["en-US", "ja-JP"]), "English");
+        assert_eq!(name(&["fr-FR", "ja-JP", "en-US"]), "Japanese");
+        // Another group's sound isn't this rendition's; with none of
+        // theirs, and with none to go by, the stream's default.
+        assert_eq!(name(&["de-DE"]), "Japanese");
+        assert_eq!(name(&[]), "Japanese");
     }
 }

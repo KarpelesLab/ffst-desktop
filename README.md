@@ -22,6 +22,9 @@ and [rsurl](https://github.com/KarpelesLab/rsurl) (HTTP).
   one, delete one. On a channel of yours, all of its videos, the private,
   unlisted and not yet ready ones included, each saying which; and its
   settings: its name, its icon and its banner.
+- Your preferences (Account > Preferences): what is listed, the playback
+  settings the site keeps, and the languages you watch in, in your order,
+  each with its subtitles or its sound only.
 
 Signing in happens in your browser: the app opens the site's sign-in page
 and carries on once you approved it there. The token is kept in the OS's
@@ -54,11 +57,16 @@ software.
 - **Subtitles** show where a video has them, unless you turned them off:
   ASS ones as they are typeset, in the fonts that come with the video,
   and SRT ones. Picture subtitles (PGS, VobSub) aren't shown.
+- **Languages**, signed in with some in your preferences: the sound is
+  the first of them the video has, and the subtitles the first of those
+  you read that it has; none over sound in a language you set to sound
+  only, and none when it has yours in no language. Without (or signed
+  out), the stream's own sound and the first subtitles.
 
 Not played: live streams, MPEG-TS segments, byte-range playlists and
 encrypted streams (the page says which, and "Open on ff.st" is beside it).
-Other audio languages, chapters and the seek bar's preview pictures
-aren't there yet.
+Choosing another audio language while it plays, chapters and the seek
+bar's preview pictures aren't there yet.
 
 ### Known
 

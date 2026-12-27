@@ -10,6 +10,12 @@ use serde_json::Value;
 
 mod channels;
 pub use channels::{InPlaylist, Picture, picture_type};
+mod preferences;
+
+pub use preferences::{
+    AUTOPLAY_NEXT, AUTOSKIP, CONTENTS, Choice, Language, PLAYBACK_QUALITY, Profile,
+    ProfileLanguage, Settings, preferred_track, sound_languages, subtitle_for,
+};
 
 /// The API and the site live on the same host.
 pub const HOST: &str = "ff.st";
@@ -203,6 +209,9 @@ pub struct Watch {
     pub subtitles: Vec<Subtitle>,
     /// The font files that come with the media, for its ASS subtitles.
     pub fonts: Vec<String>,
+    /// The languages the viewer watches in (none for nobody), the
+    /// preferred first: what its sound and subtitles are chosen by.
+    pub languages: Vec<ProfileLanguage>,
 }
 
 /// A subtitle track of a media: a file beside its stream.
@@ -620,6 +629,7 @@ fn watch(v: &Value) -> Option<Watch> {
         position: number(&v["Position"]),
         subtitles: files.clone().filter_map(subtitle).collect(),
         fonts: files.filter_map(font).collect(),
+        languages: preferences::profile_languages(Some(&v["Profile_Languages"])),
     })
 }
 

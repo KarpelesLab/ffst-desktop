@@ -813,3 +813,155 @@ fn a_channel_of_someone_else_has_no_owners_tabs() {
     // The public videos show instead.
     assert!(click_card(&mut app, &media(2).name));
 }
+
+/// The preferences as the platform would have answered: watching in
+/// Japanese (its sound only) then English.
+fn preferences() -> crate::app::Preferences {
+    use crate::api::{Language, Profile, ProfileLanguage, Settings};
+    let language = |id: &str, name: &str| Language {
+        id: id.into(),
+        name: name.into(),
+    };
+    let mine = |n: i64, language: &str, subtitles: bool| ProfileLanguage {
+        id: format!("mpl-{n}"),
+        language: language.into(),
+        priority: n * 1000,
+        subtitles,
+    };
+    crate::app::Preferences {
+        profile: Profile {
+            id: "mprf-1".into(),
+            settings: Settings::default(),
+        },
+        languages: vec![mine(1, "ja-JP", false), mine(2, "en-US", true)],
+        all: vec![
+            language("de-DE", "Deutsche"),
+            language("en-US", "English"),
+            language("fr-FR", "Français"),
+            language("ja-JP", "日本語"),
+        ],
+    }
+}
+
+#[test]
+fn the_preferences_page_shows_the_settings_and_the_languages() {
+    let mut app = app();
+    // Nobody has preferences: the page doesn't open.
+    app.state_mut().open_preferences();
+    assert!(matches!(top(&app), PageKind::Feed(_)));
+
+    app.state_mut().account = Account::SignedIn {
+        user: Some(User { name: "Ada".into() }),
+        kept: Kept::Stored,
+    };
+    app.state_mut().open_preferences();
+    shot(&mut app, "preferences-loading");
+    assert_eq!(app.state().title(), "Preferences - FF.ST");
+    let id = app.state().top().id;
+    app.state_mut().preferences_loaded(id, Ok(preferences()));
+    shot(&mut app, "preferences");
+    for text in [
+        "Preferences",
+        "Content Rating",
+        "Autoplay Next",
+        "Skip Intro/Outro",
+        "Playback Quality",
+        "Language Preferences",
+        "日本語",
+        "(ja-JP)",
+        "English",
+        "Audio only",
+    ] {
+        assert!(app.find_text(text).is_some(), "no {text:?}");
+    }
+    let page = |app: &App<State>| match top(app) {
+        PageKind::Preferences(page) => page.preferences.ready().unwrap().clone(),
+        other => panic!("not the preferences: {other:?}"),
+    };
+    let flags = |app: &App<State>| match top(app) {
+        PageKind::Preferences(page) => (page.saving, page.busy),
+        other => panic!("not the preferences: {other:?}"),
+    };
+
+    // Nothing to save until a menu says something else.
+    assert!(!app.click(Role::Button, "Save"));
+    assert!(app.click(Role::ComboBox, "Content Rating"));
+    shot(&mut app, "preferences-menu");
+    assert!(app.click(Role::ListItem, "Kids"));
+    let PageKind::Preferences(shown) = top(&app) else {
+        unreachable!()
+    };
+    assert_eq!(shown.chosen().unwrap().contents, "kids");
+    assert!(app.click(Role::Button, "Save"));
+    assert_eq!(flags(&app), (true, false));
+    shot(&mut app, "preferences-saving");
+    assert!(app.find(Role::Button, "Saving…").is_some());
+    let mut saved = page(&app).profile;
+    saved.settings.contents = "kids".into();
+    app.state_mut().preferences_saved(id, Ok(saved));
+    assert_eq!(page(&app).profile.settings.contents, "kids");
+    app.render_once();
+    assert!(app.find_text("Your preferences are saved.").is_some());
+
+    // The first can't go further up; the second can, and the platform's
+    // list then shows.
+    assert!(!app.click(Role::Button, "Move 日本語 up"));
+    assert!(app.click(Role::Button, "Move English up"));
+    assert_eq!(flags(&app), (false, true));
+    // Nothing else is sent meanwhile.
+    shot(&mut app, "preferences-busy");
+    assert!(!app.click(Role::Button, "Remove English"));
+    let mut languages = page(&app).languages;
+    languages.swap(0, 1);
+    app.state_mut().languages_changed(id, Ok(languages));
+    assert_eq!(flags(&app), (false, false));
+    assert_eq!(page(&app).languages[0].language, "en-US");
+
+    // A language's subtitles, and removing it.
+    assert!(app.click(Role::Switch, "Subtitles in 日本語"));
+    assert_eq!(flags(&app), (false, true));
+    app.state_mut()
+        .languages_changed(id, Err(crate::api::Error::new("No network")));
+    app.render_once();
+    assert!(app.find_text("No network").is_some());
+    assert!(app.click(Role::Button, "Remove English"));
+    assert_eq!(flags(&app), (false, true));
+    let mut languages = page(&app).languages;
+    languages.remove(0);
+    app.state_mut().languages_changed(id, Ok(languages));
+
+    // The menu offers the languages not listed, and adds the one chosen.
+    assert!(!app.click(Role::Button, "Add"));
+    assert!(app.click(Role::ComboBox, "Language to add"));
+    shot(&mut app, "preferences-add");
+    assert!(app.find(Role::ListItem, "日本語 (ja-JP)").is_none());
+    assert!(app.click(Role::ListItem, "English (en-US)"));
+    assert!(app.click(Role::Button, "Add"));
+    assert_eq!(flags(&app), (false, true));
+    app.state_mut().languages_changed(id, Ok(Vec::new()));
+    shot(&mut app, "preferences-empty");
+    assert!(app.find_text("No language preferences set.").is_some());
+
+    // Signing out closes the page.
+    app.state_mut().sign_out();
+    assert!(matches!(top(&app), PageKind::Feed(_)));
+}
+
+#[test]
+fn preferences_that_dont_load_offer_to_try_again() {
+    let mut app = app();
+    app.state_mut().account = Account::SignedIn {
+        user: None,
+        kept: Kept::SessionOnly,
+    };
+    app.state_mut().open_preferences();
+    let id = app.state().top().id;
+    app.state_mut()
+        .preferences_loaded(id, Err(crate::api::Error::new("Couldn't reach ff.st.")));
+    assert!(app.find_text("Couldn't reach ff.st.").is_some());
+    assert!(app.click(Role::Button, "Try again"));
+    let PageKind::Preferences(page) = top(&app) else {
+        unreachable!()
+    };
+    assert_eq!(page.preferences, Loadable::Loading);
+}

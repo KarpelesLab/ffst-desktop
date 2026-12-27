@@ -63,6 +63,10 @@ pub struct Options {
     pub box_height: u32,
     pub volume: f32,
     pub muted: bool,
+    /// The languages the viewer listens in, the preferred first: the
+    /// sound is the first of them the stream has, else the stream's own
+    /// choice.
+    pub languages: Vec<String>,
     /// The connection's speed in bits a second as the last player measured
     /// it (0: not yet), kept up to date by this one.
     pub speed: Arc<AtomicU64>,
@@ -79,6 +83,8 @@ pub struct Player {
     shared: Arc<Shared>,
     /// The picture's thread, to ask for another rendition through.
     picture: Sender<Job>,
+    /// The language the sound playing says it is in.
+    sound_language: Option<String>,
     /// Stops the watching thread when dropped.
     stop: Option<Sender<()>>,
     watcher: Option<JoinHandle<()>>,
@@ -566,8 +572,9 @@ impl Player {
         let sound = master
             .variants
             .first()
-            .and_then(|v| master.sound_for(v))
-            .map(|s| s.url.clone());
+            .and_then(|v| master.sound_in(v, &options.languages));
+        let sound_language = sound.and_then(|s| s.language.clone());
+        let sound = sound.map(|s| s.url.clone());
         let variants = sorted(master.variants);
         let unusable = vec![false; variants.len()];
         let first = choose(
@@ -650,9 +657,16 @@ impl Player {
             video,
             shared,
             picture,
+            sound_language,
             stop: Some(stop),
             watcher: Some(watcher),
         })
+    }
+
+    /// The language of the sound playing, where the stream says: `en`,
+    /// `eng`.
+    pub fn sound_language(&self) -> Option<&str> {
+        self.sound_language.as_deref()
     }
 
     /// The renditions' names, smallest first, as [`Quality::Fixed`] counts
@@ -861,6 +875,7 @@ mod live {
                 box_height: 720,
                 volume: 1.0,
                 muted: true,
+                languages: Vec::new(),
                 speed: Arc::new(AtomicU64::new(0)),
                 notify: Box::new(|| {}),
                 report: Box::new(move |at, seconds| lock(&seen).push((at, seconds))),
