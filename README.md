@@ -18,6 +18,10 @@ and [rsurl](https://github.com/KarpelesLab/rsurl) (HTTP).
 - A channel's page: its videos and its playlists.
 - Signed in: like videos, follow channels, comment, and the list of channels
   you follow. Your content preferences on the site apply to the feeds.
+- Signed in, your own channels ("My channels" in the Account menu): make
+  one, delete one. On a channel of yours, all of its videos, the private,
+  unlisted and not yet ready ones included, each saying which; and its
+  settings: its name, its icon and its banner.
 
 Signing in happens in your browser: the app opens the site's sign-in page
 and carries on once you approved it there. The token is kept in the OS's
