@@ -89,11 +89,15 @@ pub fn stage(
     let pixels = (picture_height * window.scale.get()).round().max(1.0) as u32;
     state.stage_pixels.store(pixels, Ordering::Relaxed);
 
-    let mut layers = vec![Element::boxed(BoxStyle::filled(Color::BLACK))];
+    // The picture is one control, to press; what stands over it (a wait, a
+    // problem, the stats, a way past the opening) are its neighbours, laid
+    // above it, each a control of its own to the pointer and to a screen
+    // reader alike.
+    let mut picture = vec![Element::boxed(BoxStyle::filled(Color::BLACK))];
     let over = match &page.playback {
         Playback::Playing(player) => {
             player.set_box_height(pixels);
-            layers.push(video_view(cx, &player.video));
+            picture.push(video_view(cx, &player.video));
             match (player.error(), player.video.status()) {
                 (Some(error), _) => Some(problem(cx, &error, "Try again", page_id, false)),
                 (_, VideoStatus::Failed(e)) => {
@@ -111,7 +115,7 @@ pub fn stage(
                 .flatten()
                 .find_map(|url| state.images.get(url));
             if let Some(poster) = poster {
-                layers.push(image(&poster).fit(ImageFit::Contain).opacity(0.5));
+                picture.push(image(&poster).fit(ImageFit::Contain).opacity(0.5));
             }
             Some(match other {
                 Playback::Starting => spinner(cx),
@@ -126,16 +130,7 @@ pub fn stage(
             })
         }
     };
-    if let Some(over) = over {
-        layers.push(column(vec![over]).align(Align::Center, Align::Center));
-    }
-    if page.stats && player.is_some() {
-        layers.push(stats(state, cx, page_id));
-    }
-    let mut picture = match size {
-        Some(_) => Element::layers(layers).height(picture_height),
-        None => Element::layers(layers).grow(1.0),
-    };
+    let mut picture = Element::layers(picture);
     if player.is_some() {
         picture = picture
             .key(VIDEO)
@@ -163,6 +158,17 @@ pub fn stage(
                 _ => {}
             });
     }
+    let mut layers = vec![picture];
+    if let Some(over) = over {
+        layers.push(column(vec![over]).align(Align::Center, Align::Center));
+    }
+    if page.stats && player.is_some() {
+        layers.push(stats(state, cx, page_id));
+    }
+    let picture = match size {
+        Some(_) => Element::layers(layers).height(picture_height),
+        None => Element::layers(layers).grow(1.0),
+    };
 
     let bar = match player {
         Some(player) => controls(state, cx, page_id, page, player),
@@ -216,8 +222,11 @@ fn stats(state: &State, cx: &mut Cx<State>, page_id: u64) -> Element {
         .padding(Insets::uniform(theme.spacing.md))
         .fill(Color::rgba(0, 0, 0, 190))
         .radius(8.0)
-        // (A click on it isn't one on the picture.)
-        .on_tap(cx, |_: &mut State| {});
+        // A click on it isn't one on the picture under it; and it is a
+        // group of what it holds, not one button named by its first line.
+        .on_tap(cx, |_: &mut State| {})
+        .role(Role::Group)
+        .a11y_label("Stats for nerds");
     column(vec![panel])
         .align(Align::Start, Align::Start)
         .padding(Insets::uniform(theme.spacing.md))

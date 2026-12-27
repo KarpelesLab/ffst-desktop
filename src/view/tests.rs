@@ -1966,3 +1966,50 @@ fn an_owned_video_is_added_to_a_playlist() {
     assert!(app.click(Role::Button, "Done"));
     assert_eq!(app.state().playlist_ui.dialog, None);
 }
+
+/// A media page whose video is open and fed nothing: what stands around
+/// the picture, without a stream. Says the page's id.
+fn playing_app(seconds: u64) -> (App<State>, u64) {
+    let mut app = app();
+    app.state_mut().open_media(media(1));
+    let id = app.state().top().id;
+    if let Some(PageKind::Media(page)) = app.state_mut().pages.last_mut().map(|p| &mut p.kind) {
+        let player = crate::player::Player::idle(Duration::from_secs(seconds));
+        page.playback = Playback::Playing(player);
+    }
+    app.render_once();
+    (app, id)
+}
+
+fn media_page(app: &App<State>) -> &crate::app::MediaPage {
+    match top(app) {
+        PageKind::Media(page) => page,
+        _ => panic!("a media page shows"),
+    }
+}
+
+#[test]
+fn what_stands_over_the_picture_is_reached_by_role() {
+    let (mut app, id) = playing_app(600);
+    app.state_mut().toggle_stats(id);
+    shot(&mut app, "stage-stats");
+    assert!(app.find(Role::Button, "Copy the stats").is_some());
+    assert!(app.find_text("@sample/key1").is_some());
+    let playing = |app: &App<State>| media_page(app).player().unwrap().video.is_playing();
+    // A press on the panel isn't one on the picture under it.
+    let panel = app.find(Role::Group, "Stats for nerds").expect("the panel");
+    app.click_at(Point::new(
+        panel.bounds.max_x() - 4.0,
+        panel.bounds.min_y() + 4.0,
+    ));
+    assert!(!playing(&app));
+    // Its buttons are pressed, not the panel nor the picture.
+    assert!(app.click(Role::Button, "Close the stats"));
+    assert!(!media_page(&app).stats && !playing(&app));
+    app.render_once();
+    assert!(app.find(Role::Button, "Copy the stats").is_none());
+    // And the picture is still there to press, under what waits over it.
+    let picture = app.find(Role::Button, "Video").expect("the picture");
+    app.click_at(picture.bounds.center());
+    assert!(playing(&app));
+}

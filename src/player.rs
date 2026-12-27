@@ -724,6 +724,48 @@ impl Player {
     }
 }
 
+#[cfg(test)]
+impl Player {
+    /// A player nothing feeds: a video `length` long that waits for its
+    /// first segment for ever, for the tests of what is drawn around one.
+    pub fn idle(length: Duration) -> Player {
+        let (video, feed) = Video::open_stream(
+            // (With the sound apart, the sound card would be opened.)
+            StreamOptions::new().duration(length),
+            VideoOptions::new().muted(true),
+        )
+        .expect("a stream opens with nothing fed");
+        let shared = Arc::new(Shared {
+            feed,
+            variants: Vec::new(),
+            sound: None,
+            quality: Mutex::new(Quality::Auto),
+            box_height: AtomicU32::new(1),
+            speed: Arc::new(AtomicU64::new(0)),
+            playing: AtomicUsize::new(usize::MAX),
+            unusable: Mutex::new(Vec::new()),
+            playlists: Mutex::new(HashMap::new()),
+            inits: Mutex::new(HashMap::new()),
+            error: Mutex::new(None),
+            busy: AtomicUsize::new(0),
+            finished: [AtomicBool::new(false), AtomicBool::new(false)],
+            again: [AtomicBool::new(false), AtomicBool::new(false)],
+            stopped: AtomicBool::new(false),
+            notify: Box::new(|| {}),
+        });
+        // (Nobody hears what is asked through it.)
+        let (picture, _) = mpsc::channel();
+        Player {
+            video,
+            shared,
+            picture,
+            sound_language: None,
+            stop: None,
+            watcher: None,
+        }
+    }
+}
+
 impl Drop for Player {
     fn drop(&mut self) {
         self.video.pause();
