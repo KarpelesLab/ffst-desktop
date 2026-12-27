@@ -2179,3 +2179,78 @@ fn the_seek_bar_shows_the_moment_under_the_pointer() {
     assert!(media_page(&app).hover.is_none());
     assert!(app.find_text("2:30").is_none());
 }
+
+/// The second video of the sample playlist, playing (see [`playing_app`])
+/// and marked as an episode: a logo, an opening, its content, an ending
+/// and what comes next week.
+fn series_app() -> App<State> {
+    let mut app = tall_app();
+    open_playlist(&mut app);
+    assert!(app.click(Role::Button, &media(2).name));
+    if let Some(PageKind::Media(page)) = app.state_mut().pages.last_mut().map(|p| &mut p.kind) {
+        let player = crate::player::Player::idle(Duration::from_secs(1500));
+        player.video.play();
+        page.playback = Playback::Playing(player);
+        page.chapters = vec![
+            chapter("intro_logo", 0.0, ""),
+            chapter("opening", 60.0, ""),
+            chapter("content", 150.0, ""),
+            chapter("ending", 1300.0, ""),
+            chapter("next_ep_summary", 1400.0, ""),
+        ];
+    }
+    app.render_once();
+    app
+}
+
+#[test]
+fn in_a_playlist_the_settings_say_what_plays_by_itself() {
+    let settings = |autoplay_next: &str, autoskip: &str| crate::api::Settings {
+        autoplay_next: autoplay_next.into(),
+        autoskip: autoskip.into(),
+        ..Default::default()
+    };
+    // As the site has them for nobody: the next video starts by itself,
+    // and openings are skipped after a playlist's first video.
+    let mut app = series_app();
+    assert!(app.state().autoplays_next());
+    seek(&mut app, 61.0);
+    assert_eq!(position(&app, 150.0), 150.0);
+    // The ending is all that is left of it: on to the next.
+    seek(&mut app, 1301.0);
+    assert_eq!(playing(&app), ("key3".into(), Some(2)));
+
+    // Asked first: the ending has a button to the next, and plays.
+    let mut app = series_app();
+    app.state_mut().keep_settings(settings("ask", "never"));
+    assert!(!app.state().autoplays_next());
+    seek(&mut app, 61.0);
+    assert!(stays(&app, 61.0));
+    seek(&mut app, 1301.0);
+    assert_eq!(playing(&app), ("key2".into(), Some(1)));
+    assert!(app.find(Role::Button, "Skip Ending").is_none());
+    assert!(app.click(Role::Button, "Next Episode"));
+    assert_eq!(playing(&app), ("key3".into(), Some(2)));
+
+    // Skipping without asking doesn't start the next video where that
+    // is to be asked for.
+    let mut app = series_app();
+    app.state_mut().keep_settings(settings("never", "always"));
+    seek(&mut app, 1301.0);
+    assert!(stays(&app, 1301.0));
+    assert_eq!(playing(&app), ("key2".into(), Some(1)));
+
+    // The playlist's first video shows its opening.
+    let mut app = series_app();
+    assert!(app.click(Role::Button, "Previous"));
+    assert_eq!(playing(&app), ("key1".into(), Some(0)));
+    if let Some(PageKind::Media(page)) = app.state_mut().pages.last_mut().map(|p| &mut p.kind) {
+        let player = crate::player::Player::idle(Duration::from_secs(1500));
+        player.video.play();
+        page.playback = Playback::Playing(player);
+        page.chapters = vec![chapter("opening", 0.0, ""), chapter("content", 90.0, "")];
+    }
+    seek(&mut app, 10.0);
+    assert!(stays(&app, 10.0));
+    assert!(app.find(Role::Button, "Skip Opening").is_some());
+}

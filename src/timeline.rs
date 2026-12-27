@@ -145,6 +145,19 @@ pub fn skip(chapters: &[Chapter], at: f64, has_next: bool) -> Option<Skip> {
     }
 }
 
+/// Whether the next video of a playlist starts by itself when one ends,
+/// by the profile's `Autoplay_Next` setting: it does unless that says
+/// `ask` or `never`.
+pub fn autoplays_next(setting: &str) -> bool {
+    !matches!(setting, "ask" | "never")
+}
+
+/// What a video that ended offers when the next one didn't start by
+/// itself: the way to it, where the setting is to ask.
+pub fn at_end(setting: &str, has_next: bool) -> Option<Skip> {
+    (setting == "ask" && has_next).then_some(Skip::Next)
+}
+
 /// Whether openings and endings are skipped without asking, by the
 /// profile's `Autoskip` setting: `always`, `never`, or
 /// `after_first_episode`, which skips them in every video of a playlist
@@ -279,6 +292,19 @@ mod tests {
         assert_eq!(skip(&c, 1301.0, true), Some(Skip::Next));
         assert_eq!(skip(&c, 1301.0, false), None);
         assert_eq!(Skip::Next.label(), "Next Episode");
+    }
+
+    #[test]
+    fn the_profile_says_whether_the_next_video_starts_by_itself() {
+        assert!(autoplays_next("always"));
+        assert!(autoplays_next(""));
+        assert!(!autoplays_next("ask"));
+        assert!(!autoplays_next("never"));
+        // Asking is a button where the video ended, when one follows.
+        assert_eq!(at_end("ask", true), Some(Skip::Next));
+        assert_eq!(at_end("ask", false), None);
+        assert_eq!(at_end("never", true), None);
+        assert_eq!(at_end("always", true), None);
     }
 
     #[test]

@@ -56,9 +56,59 @@ pub enum Quality {
     Fixed(usize),
 }
 
+/// How good a picture a viewer's settings ask for, whatever the video's
+/// renditions are: the profile's `Playback_Quality`, when it isn't `auto`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    Low,
+    Medium,
+    High,
+}
+
+impl Level {
+    /// The setting as the platform says it. `None` for `auto`, and for
+    /// what isn't one of its values.
+    pub fn of(setting: &str) -> Option<Level> {
+        match setting {
+            "low" => Some(Level::Low),
+            "med" => Some(Level::Medium),
+            "high" => Some(Level::High),
+            _ => None,
+        }
+    }
+
+    /// The tallest picture it takes, in lines.
+    fn ceiling(self) -> u32 {
+        match self {
+            Level::Low => 360,
+            Level::Medium => 720,
+            Level::High => u32::MAX,
+        }
+    }
+}
+
+/// The rendition a `level` means among `variants` (in the player's order,
+/// see [`sorted`]): the tallest within its ceiling, in the codec cheapest
+/// to decode; the smallest there is when all are over it.
+fn at_level(variants: &[Variant], level: Level) -> Option<usize> {
+    let within = variants
+        .iter()
+        .map(|v| v.height)
+        .filter(|height| *height <= level.ceiling())
+        .max();
+    match within {
+        Some(height) => variants.iter().position(|v| v.height == height),
+        None => (!variants.is_empty()).then_some(0),
+    }
+}
+
 /// What a player is opened with.
 pub struct Options {
     pub quality: Quality,
+    /// With [`Quality::Auto`], the level the first rendition is fixed at
+    /// instead: the viewer's setting, which the quality menu then shows
+    /// and changes like a choice of theirs.
+    pub level: Option<Level>,
     /// How high the box the picture will show in is, in pixels.
     pub box_height: u32,
     pub volume: f32,
@@ -577,10 +627,16 @@ impl Player {
         let sound = sound.map(|s| s.url.clone());
         let variants = sorted(master.variants);
         let unusable = vec![false; variants.len()];
+        let quality = match (options.quality, options.level) {
+            (Quality::Auto, Some(level)) => {
+                at_level(&variants, level).map_or(Quality::Auto, Quality::Fixed)
+            }
+            (quality, _) => quality,
+        };
         let first = choose(
             &variants,
             &unusable,
-            options.quality,
+            quality,
             options.speed.load(Ordering::Relaxed),
             options.box_height,
         )
@@ -607,7 +663,7 @@ impl Player {
             )])),
             variants,
             sound,
-            quality: Mutex::new(options.quality),
+            quality: Mutex::new(quality),
             box_height: AtomicU32::new(options.box_height.max(1)),
             speed: options.speed,
             playing: AtomicUsize::new(usize::MAX),
@@ -864,6 +920,32 @@ mod tests {
         assert_eq!(ladder[i].height, 720, "the largest that does decode");
         assert_eq!(choose(&ladder, &[true; 7], Quality::Auto, 0, 480), None);
     }
+
+    #[test]
+    fn a_level_names_the_tallest_rendition_within_it() {
+        let ladder = ladder();
+        let at = |level| {
+            let i = at_level(&ladder, level).unwrap();
+            (ladder[i].height, ladder[i].codec)
+        };
+        assert_eq!(at(Level::Low), (360, Codec::H264));
+        assert_eq!(at(Level::Medium), (720, Codec::H264));
+        // The codec cheapest to decode, where two share the height.
+        assert_eq!(at(Level::High), (1080, Codec::Hevc));
+        // A video with nothing that small plays in its smallest.
+        let large = sorted(vec![
+            variant(1080, Codec::Hevc, 3_566_768),
+            variant(720, Codec::H264, 2_076_643),
+        ]);
+        assert_eq!(at_level(&large, Level::Low), Some(0));
+        assert_eq!(at_level(&[], Level::High), None);
+        // As the platform says them.
+        assert_eq!(Level::of("low"), Some(Level::Low));
+        assert_eq!(Level::of("med"), Some(Level::Medium));
+        assert_eq!(Level::of("high"), Some(Level::High));
+        assert_eq!(Level::of("auto"), None);
+        assert_eq!(Level::of(""), None);
+    }
 }
 
 #[cfg(test)]
@@ -914,6 +996,7 @@ mod live {
             Duration::ZERO,
             Options {
                 quality: Quality::Auto,
+                level: None,
                 box_height: 720,
                 volume: 1.0,
                 muted: true,

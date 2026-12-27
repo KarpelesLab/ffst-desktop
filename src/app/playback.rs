@@ -4,10 +4,11 @@
 use std::sync::atomic::Ordering;
 
 use stipple::prelude::*;
+use stipple::video::VideoStatus;
 
-use super::{Hover, PageKind, Playback, State, VIDEO};
+use super::{Hover, MediaPage, PageKind, Playback, State, VIDEO};
 use crate::api::{self, Media};
-use crate::player::{self, Player, Quality};
+use crate::player::{self, Level, Player, Quality};
 use crate::timeline::{self, Skip};
 
 /// A video opened, and what its media came with.
@@ -60,6 +61,14 @@ fn load_subtitles(track: &api::Subtitle, fonts: &[String]) -> Result<Loaded, Str
     })
 }
 
+impl MediaPage {
+    /// Whether a video follows this one in the playlist it plays through.
+    fn has_next(&self) -> bool {
+        let queue = self.queue.as_ref();
+        queue.is_some_and(|queue| queue.neighbour(true).is_some())
+    }
+}
+
 impl State {
     /// How videos play for whoever is signed in: their profile's settings
     /// once known, and until then, as for nobody, what the site means by
@@ -97,16 +106,24 @@ impl State {
         if p.media.ready().is_some_and(Media::not_ready) {
             return;
         }
+        // A video opened anew starts as the viewer's settings say; one
+        // asked for again keeps the quality it had.
+        let fresh = p.player().is_none();
         let (resume, quality) = match p.player() {
             Some(player) => (Some(player.video.position()), player.quality()),
             None => (None, Quality::Auto),
         };
         // (The last player closes here.)
         p.playback = Playback::Starting;
+        // What came with the last video isn't this one's.
+        p.chapters.clear();
+        p.sprites = None;
+        p.hover = None;
         let (channel, key) = (p.channel.clone(), p.key.clone());
         let (volume, muted, speed, box_height) = options;
         // Their settings are asked for with the first video they play.
         let known = matches!(&self.settings, Some((api, _)) if api.same_session(&self.api));
+        let wanted = self.settings().playback_quality;
         self.run(
             move |api| {
                 let settings = match api.signed_in() && !known {
@@ -144,8 +161,12 @@ impl State {
                         });
                     }
                 };
+                let wanted = settings
+                    .as_ref()
+                    .map_or(wanted, |s| s.playback_quality.clone());
                 let options = player::Options {
                     quality,
+                    level: Level::of(&wanted).filter(|_| fresh),
                     box_height,
                     volume,
                     muted,
@@ -299,12 +320,13 @@ impl State {
         let PageKind::Media(p) = &page.kind else {
             return None;
         };
-        let at = p.player()?.video.position().as_secs_f64();
-        let has_next = p
-            .queue
-            .as_ref()
-            .is_some_and(|q| q.neighbour(true).is_some());
-        timeline::skip(&p.chapters, at, has_next)
+        let video = &p.player()?.video;
+        let ended = video.status() == VideoStatus::Ended;
+        timeline::skip(&p.chapters, video.position().as_secs_f64(), p.has_next()).or_else(|| {
+            // Left at its end with a video after it: the way there.
+            let setting = self.settings().autoplay_next;
+            timeline::at_end(&setting, p.has_next()).filter(|_| ended)
+        })
     }
 
     /// Take the way past what plays on page `page_id`.
@@ -329,12 +351,19 @@ impl State {
         self.playback_changed(page_id);
     }
 
+    /// Whether the next video of a playlist starts by itself when one
+    /// ends: the viewer's setting, which the playlists go by.
+    pub fn autoplays_next(&self) -> bool {
+        timeline::autoplays_next(&self.settings().autoplay_next)
+    }
+
     /// Take the video playing on page `page_id` past the opening or the
     /// ending it is in, when the viewer's settings say to without asking
     /// (see [`timeline::autoskips`]). Once for each: one gone back to
     /// plays.
     fn autoskip(&mut self, page_id: u64) {
         let setting = self.settings().autoskip;
+        let next = self.autoplays_next();
         let Some(p) = self.media_page(page_id) else {
             return;
         };
@@ -352,9 +381,18 @@ impl State {
         if p.skipped.contains(&chapter) {
             return;
         }
-        if let Some(Skip::Opening(to) | Skip::Ending(to)) = timeline::skip(&p.chapters, at, false) {
-            player.video.seek(Duration::from_secs_f64(to));
-            p.skipped.push(chapter);
+        match timeline::skip(&p.chapters, at, p.has_next()) {
+            Some(Skip::Opening(to) | Skip::Ending(to)) => {
+                player.video.seek(Duration::from_secs_f64(to));
+                p.skipped.push(chapter);
+            }
+            // The ending is all that is left: on to the next video, where
+            // that starts by itself.
+            Some(Skip::Next) if next => {
+                p.skipped.push(chapter);
+                self.queue_step(page_id, true);
+            }
+            _ => {}
         }
     }
 

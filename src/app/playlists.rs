@@ -1152,7 +1152,7 @@ impl State {
                 && p.player()
                     .is_some_and(|player| player.video.status() == VideoStatus::Ended)
         });
-        if ended {
+        if ended && self.autoplays_next() {
             self.queue_step(page_id, true);
         }
     }
