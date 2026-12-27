@@ -382,7 +382,10 @@ impl State {
     }
 
     /// A media changed (its title, who sees it, its picture): every copy
-    /// of it the open pages hold says what `fresh` says.
+    /// of it the open pages hold says what `fresh` says. One that is no
+    /// longer everybody's to see leaves the lists of what is: the feeds,
+    /// and its channel's public videos. All of its channel's videos, which
+    /// its owner sees, keep it, and so do its own pages.
     pub(crate) fn tell_media(&mut self, fresh: &Media) {
         if fresh.id.is_empty() {
             return;
@@ -404,6 +407,34 @@ impl State {
                 media.poster = fresh.poster.clone();
             }
         });
+        // (Read without who sees it, it says nothing of that.)
+        if !fresh.visibility.is_empty() && fresh.visibility != "public" {
+            for page in &mut self.pages {
+                if let Some(videos) = page.videos_mut() {
+                    take_out(videos, |media| media.id == fresh.id);
+                }
+            }
+        }
+    }
+
+    /// The media `media_id` may no longer be for those the public lists
+    /// were made for (its audience changed, and the platform lists by the
+    /// viewer's content preferences): the lists that hold it are read
+    /// again, for the platform to say.
+    pub(crate) fn relist_media(&mut self, media_id: &str) {
+        let mut holding = Vec::new();
+        for page in &mut self.pages {
+            let id = page.id;
+            if let Some(videos) = page.videos_mut()
+                && videos.items.iter().any(|media| media.id == media_id)
+            {
+                videos.start_over();
+                holding.push(id);
+            }
+        }
+        for id in holding {
+            self.load_videos(id);
+        }
     }
 
     /// Some media are no more (those `gone` says): the lists open hold
@@ -430,10 +461,7 @@ impl State {
                 _ => Vec::new(),
             };
             for list in lists {
-                let before = list.items.len();
-                list.items.retain(|media| !gone(media));
-                let dropped = (before - list.items.len()) as u64;
-                list.total = list.total.saturating_sub(dropped);
+                take_out(list, &gone);
             }
         }
         for id in playlists {
@@ -705,6 +733,14 @@ impl State {
             Err(e) => self.toast(e.message, ToastKind::Error),
         }
     }
+}
+
+/// Take the media `gone` says out of a list, and out of its count.
+fn take_out(list: &mut Videos, gone: impl Fn(&Media) -> bool) {
+    let before = list.items.len();
+    list.items.retain(|media| !gone(media));
+    let dropped = (before - list.items.len()) as u64;
+    list.total = list.total.saturating_sub(dropped);
 }
 
 fn is_channel(page: &mut Page) -> bool {
@@ -1036,7 +1072,7 @@ mod tests {
         let mut s = with_copies();
         let fresh = Media {
             name: "A new title".into(),
-            visibility: "private".into(),
+            visibility: "public".into(),
             status: "valid".into(),
             thumbnail: Some("https://sample/new".into()),
             // (Read without what the cards count.)
@@ -1050,7 +1086,7 @@ mod tests {
         s.tell_media(&fresh);
         let card = &home(&s).items[0];
         assert_eq!((card.name.as_str(), card.likes), ("A new title", 7));
-        assert_eq!(card.visibility, "private");
+        assert_eq!(card.visibility, "public");
         assert_eq!(card.thumbnail.as_deref(), Some("https://sample/new"));
         assert_eq!(home(&s).items[2].name, "Video c");
         let PageKind::Playlist(page) = &s.pages[2].kind else {
@@ -1063,6 +1099,64 @@ mod tests {
             ..fresh
         });
         assert!(home(&s).items[0].thumbnail.is_some());
+    }
+
+    #[test]
+    fn a_video_no_longer_public_leaves_the_public_lists() {
+        let keys = |videos: &Videos| -> Vec<String> {
+            videos.items.iter().map(|m| m.key.clone()).collect()
+        };
+        for visibility in ["unlisted", "private"] {
+            let mut s = with_copies();
+            // Its channel's page too, as its owner sees it.
+            let id = open(&mut s, channel(1), ChannelTab::All);
+            s.videos_loaded(id, 0, page(&["a", "c"], 1));
+            s.all_loaded(id, 0, page(&["a", "c", "d"], 1));
+            let total = owner(&s).all.total;
+            let fresh = Media {
+                visibility: visibility.into(),
+                ..media("a")
+            };
+            s.tell_media(&fresh);
+            assert_eq!(keys(home(&s)), ["b", "c"]);
+            assert_eq!(home(&s).total, 2);
+            let PageKind::Channel(channel) = &s.top().kind else {
+                unreachable!()
+            };
+            assert_eq!(keys(&channel.videos), ["c"]);
+            // All of the channel's videos keep it, saying what it is now;
+            // so do its own page and the playlist it is in.
+            assert_eq!(keys(&owner(&s).all), ["a", "c", "d"]);
+            assert_eq!(owner(&s).all.total, total);
+            assert_eq!(owner(&s).all.items[0].visibility, visibility);
+            assert!(matches!(&s.pages[1].kind, PageKind::Media(p) if p.key == "a"));
+            let PageKind::Playlist(playlist) = &s.pages[2].kind else {
+                unreachable!()
+            };
+            assert_eq!(playlist.items.ready().unwrap().len(), 1);
+        }
+
+        // One read without who sees it changes nothing of where it is.
+        let mut s = with_copies();
+        s.tell_media(&media("a"));
+        assert_eq!(home(&s).items.len(), 3);
+    }
+
+    #[test]
+    fn a_video_for_another_audience_has_its_lists_read_again() {
+        let mut s = with_copies();
+        let id = open(&mut s, channel(2), ChannelTab::Videos);
+        s.videos_loaded(id, 0, page(&["b"], 1));
+        let asked = s.asked.get();
+        s.relist_media(&media("a").id);
+        // The home feed held it: it starts over. The other channel's
+        // videos didn't.
+        assert!(home(&s).items.is_empty() && home(&s).loading);
+        let PageKind::Channel(channel) = &s.top().kind else {
+            unreachable!()
+        };
+        assert_eq!(channel.videos.items.len(), 1);
+        assert_eq!(s.asked.get(), asked + 1);
     }
 
     #[test]

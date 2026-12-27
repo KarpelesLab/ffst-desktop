@@ -722,7 +722,12 @@ impl State {
         let Some(p) = self.manage_mut(page_id) else {
             return;
         };
+        // (Who it is for decides which lists have it: see below.)
+        let mut relist = None;
         if let Some(details) = p.details.ready_mut() {
+            if details.audience != changes.audience && changes.visibility == "public" {
+                relist = Some(details.id.clone());
+            }
             details.name = changes.name;
             details.description = changes.description;
             details.visibility = changes.visibility;
@@ -733,6 +738,11 @@ impl State {
         self.toast("Saved.", ToastKind::Success);
         // The page it came from shows the new title, and so do its cards.
         self.media_changed(page_id);
+        // What the platform lists for the viewer goes by a video's
+        // audience: the lists that have this one are its to make again.
+        if let Some(media_id) = relist {
+            self.relist_media(&media_id);
+        }
     }
 
     /// The media of the manage page `page_id` changed: read it again, for
@@ -1416,6 +1426,49 @@ mod tests {
         assert!(!page.busy);
         assert_eq!(page.details.ready().unwrap().visibility, "unlisted");
         assert_eq!(s.toasts.len(), 1);
+    }
+
+    #[test]
+    fn a_change_of_audience_has_the_lists_that_hold_the_media_read_again() {
+        let listed = |s: &mut State| {
+            let home = s.pages[0].id;
+            let card = Media {
+                id: "chmed-1".into(),
+                key: "k".into(),
+                ..Media::default()
+            };
+            let page = api::Page {
+                items: vec![card],
+                pages: 1,
+                total: 1,
+            };
+            s.videos_loaded(home, 0, Ok(page));
+        };
+        let held = |s: &State| match &s.pages[0].kind {
+            PageKind::Feed(p) => p.videos.items.len(),
+            _ => unreachable!(),
+        };
+        let public = || Details {
+            visibility: "public".into(),
+            ..details()
+        };
+        // For adults only from now on: whether the viewer still has it
+        // listed is the platform's to say.
+        let (mut s, id) = managing();
+        listed(&mut s);
+        s.details_loaded(id, Ok(public()));
+        let mut changes = s.manage_mut(id).unwrap().form.changes();
+        changes.audience = "adults".into();
+        s.details_saved(id, changes, Ok(()));
+        assert_eq!(held(&s), 0);
+
+        // Another title is told to the card where it is.
+        let (mut s, id) = managing();
+        listed(&mut s);
+        s.details_loaded(id, Ok(public()));
+        let changes = s.manage_mut(id).unwrap().form.changes();
+        s.details_saved(id, changes, Ok(()));
+        assert_eq!(held(&s), 1);
     }
 
     #[test]
