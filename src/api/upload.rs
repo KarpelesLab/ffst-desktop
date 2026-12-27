@@ -294,4 +294,225 @@ mod tests {
         assert_ne!(stopped.kind(), io::ErrorKind::Interrupted);
         std::fs::remove_file(&path).unwrap();
     }
+
+    // ---- The whole exchange, with this machine standing in for the
+    // platform and its storage ------------------------------------------
+
+    use std::io::Write;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{Arc, Mutex};
+
+    /// A request the stand-in got.
+    #[derive(Debug, Clone)]
+    struct Seen {
+        method: String,
+        path: String,
+        range: Option<String>,
+        kind: Option<String>,
+        body: Vec<u8>,
+    }
+
+    /// Read one request off a connection.
+    fn request(stream: &mut TcpStream) -> Option<Seen> {
+        let mut head = Vec::new();
+        let mut byte = [0];
+        while !head.ends_with(b"\r\n\r\n") {
+            if stream.read(&mut byte).ok()? == 0 {
+                return None;
+            }
+            head.push(byte[0]);
+        }
+        let head = String::from_utf8_lossy(&head).into_owned();
+        let mut lines = head.lines();
+        let mut first = lines.next()?.split(' ');
+        let (method, path) = (first.next()?.to_owned(), first.next()?.to_owned());
+        let header = |name: &str| {
+            head.lines().skip(1).find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                key.eq_ignore_ascii_case(name)
+                    .then(|| value.trim().to_owned())
+            })
+        };
+        if header("Expect").is_some() {
+            stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").ok()?;
+        }
+        let length = header("Content-Length").and_then(|l| l.parse().ok());
+        let mut body = vec![0; length.unwrap_or(0)];
+        stream.read_exact(&mut body).ok()?;
+        Some(Seen {
+            method,
+            path,
+            range: header("Content-Range"),
+            kind: header("Content-Type"),
+            body,
+        })
+    }
+
+    /// Answer as the platform would an upload to `chan-1`, offering parts
+    /// of `blocksize` (or none, for null). The API that talks to it, and
+    /// what it was asked.
+    fn platform(blocksize: Value) -> (Api, Arc<Mutex<Vec<Seen>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (log, put) = (seen.clone(), format!("http://{host}/storage/up-1"));
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let Some(seen) = request(&mut stream) else {
+                    continue;
+                };
+                let answer = match (seen.method.as_str(), seen.path.as_str()) {
+                    ("POST", "/_special/rest/Channel/chan-1/Media:upload") => json!({
+                        "result": "success",
+                        "data": { "PUT": put, "Complete": "Blob/up-1:done", "Blocksize": blocksize },
+                    }),
+                    ("PUT", "/storage/up-1") => json!({}),
+                    ("POST", "/_special/rest/Blob/up-1:done") => json!({
+                        "result": "success",
+                        "data": { "Channel_Media__": "chmed-new", "Key": "new-key" },
+                    }),
+                    _ => json!({ "result": "error", "error": "Not here." }),
+                };
+                log.lock().unwrap().push(seen);
+                let answer = answer.to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                    answer.len()
+                );
+            }
+        });
+        let api = Api {
+            client: klbfw::Client::with_config(klbfw::Config::new("http".into(), host)),
+            session: Default::default(),
+        };
+        (api, seen)
+    }
+
+    /// A file of `size` bytes that goes with what this returns.
+    struct Scratch(std::path::PathBuf);
+
+    impl Scratch {
+        fn new(name: &str, size: usize) -> Self {
+            let dir = std::env::temp_dir().join(format!("ffst-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let bytes: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+            std::fs::write(dir.join("clip.mp4"), bytes).unwrap();
+            Scratch(dir)
+        }
+
+        fn file(&self) -> std::path::PathBuf {
+            self.0.join("clip.mp4")
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_file_goes_up_in_parts_and_comes_back_as_a_media() {
+        // The size of the parts as a string, as the platform may send it.
+        let (api, seen) = platform(json!("1000"));
+        let scratch = Scratch::new("parts", 2500);
+        let progress = Arc::new(Mutex::new(Vec::new()));
+        let heard = progress.clone();
+        let cancel = AtomicBool::new(false);
+        let media = api
+            .upload_media("chan-1", &scratch.file(), &cancel, move |sent| {
+                heard.lock().unwrap().push(sent)
+            })
+            .unwrap();
+        assert_eq!(
+            media,
+            Uploaded {
+                id: "chmed-new".into(),
+                key: "new-key".into()
+            }
+        );
+        assert_eq!(*progress.lock().unwrap(), [0, 1000, 2000, 2500]);
+
+        let seen = seen.lock().unwrap();
+        // What the site's uploader says of a file.
+        let said: Value = serde_json::from_slice(&seen[0].body).unwrap();
+        assert_eq!(said["filename"], "clip.mp4");
+        assert_eq!(said["size"], 2500);
+        assert_eq!(said["type"], "video/mp4");
+        assert!(said["lastModified"].as_u64().unwrap() > 1_600_000_000);
+        let parts: Vec<&Seen> = seen.iter().filter(|s| s.method == "PUT").collect();
+        let ranges: Vec<_> = parts.iter().map(|p| p.range.as_deref().unwrap()).collect();
+        assert_eq!(
+            ranges,
+            ["bytes 0-999/*", "bytes 1000-1999/*", "bytes 2000-2499/*"]
+        );
+        assert!(parts.iter().all(|p| p.kind.as_deref() == Some("video/mp4")));
+        let sent: Vec<u8> = parts.iter().flat_map(|p| p.body.clone()).collect();
+        assert_eq!(sent, std::fs::read(scratch.file()).unwrap());
+        assert_eq!(seen.last().unwrap().path, "/_special/rest/Blob/up-1:done");
+        assert_eq!(seen.len(), 5);
+    }
+
+    #[test]
+    fn a_cancelled_upload_stops_before_its_next_part() {
+        let (api, seen) = platform(json!(1000));
+        let scratch = Scratch::new("cancel", 2500);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        // Cancelled as the first part lands.
+        let result = api.upload_media("chan-1", &scratch.file(), &cancel, move |sent| {
+            stop.store(sent > 0, Ordering::Relaxed);
+        });
+        assert_eq!(result.unwrap_err().message, "Cancelled");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.iter().filter(|s| s.method == "PUT").count(), 1);
+        // Never said to be complete.
+        assert_eq!(seen.len(), 2);
+    }
+
+    #[test]
+    fn a_big_file_is_not_read_whole_where_no_parts_are_offered() {
+        let (api, seen) = platform(Value::Null);
+        let scratch = Scratch::new("whole", 10);
+        // Big, but only in name: nothing of it is on the disk.
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(scratch.file())
+            .unwrap();
+        file.set_len(WHOLE_LIMIT + 1).unwrap();
+        let cancel = AtomicBool::new(false);
+        let error = api
+            .upload_media("chan-1", &scratch.file(), &cancel, |_| {})
+            .unwrap_err();
+        assert!(error.message.contains("too big"), "{error}");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+
+        // A small one goes in one piece.
+        file.set_len(10).unwrap();
+        let media = api
+            .upload_media("chan-1", &scratch.file(), &cancel, |_| {})
+            .unwrap();
+        assert_eq!(media.key, "new-key");
+        let seen = seen.lock().unwrap();
+        let whole = seen.iter().find(|s| s.method == "PUT").unwrap();
+        assert_eq!((whole.body.len(), &whole.range), (10, &None));
+    }
+
+    #[test]
+    fn a_file_that_isnt_there_says_so_without_asking_the_platform() {
+        let (api, seen) = platform(json!(1000));
+        let cancel = AtomicBool::new(false);
+        let missing = std::env::temp_dir().join("ffst-no-such-file.mp4");
+        let error = api
+            .upload_media("chan-1", &missing, &cancel, |_| {})
+            .unwrap_err();
+        assert!(
+            error
+                .message
+                .starts_with("ffst-no-such-file.mp4 couldn't be read")
+        );
+        assert!(seen.lock().unwrap().is_empty());
+    }
 }
