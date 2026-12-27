@@ -8,6 +8,9 @@
 use klbfw::{Client, Config, Response, RestError, Token, json};
 use serde_json::Value;
 
+mod channels;
+pub use channels::{InPlaylist, Picture, picture_type};
+
 /// The API and the site live on the same host.
 pub const HOST: &str = "ff.st";
 /// The OAuth2 application the app signs in as.
@@ -150,6 +153,8 @@ pub struct Channel {
     pub liked: bool,
     pub followers: u64,
     pub followed: bool,
+    /// Unix time it was made.
+    pub created: i64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -178,6 +183,11 @@ pub struct Media {
     /// The picture's size, where the platform knows it.
     pub width: u32,
     pub height: u32,
+    /// Who can see it (`public`, `unlisted`, `private`) and where its
+    /// preparation stands (`valid` once it can be watched), in the
+    /// platform's words.
+    pub visibility: String,
+    pub status: String,
 }
 
 /// What the platform hands over to play a media.
@@ -561,6 +571,7 @@ fn channel(v: &Value) -> Channel {
         liked: flag(&v["Likes"]["Liked"]),
         followers: count(&v["Follows"]["Follow_Count"]),
         followed: flag(&v["Follows"]["Followed"]),
+        created: unix(&v["Created"]),
     }
 }
 
@@ -589,6 +600,8 @@ fn media(v: &Value) -> Media {
         channel: v["Channel"].is_object().then(|| channel(&v["Channel"])),
         width: count(&v["Width"]) as u32,
         height: count(&v["Height"]) as u32,
+        visibility: text(v, "Visibility"),
+        status: text(v, "Status"),
     }
 }
 

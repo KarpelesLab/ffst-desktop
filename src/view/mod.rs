@@ -3,6 +3,7 @@
 
 mod channel;
 mod media;
+mod my_channels;
 mod stage;
 #[cfg(test)]
 mod tests;
@@ -35,6 +36,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> Element {
         PageKind::Channel(p) => channel::view(state, cx, page.id, p),
         PageKind::Playlist(p) => channel::playlist(state, cx, page.id, p),
         PageKind::Following(p) => channel::following(state, cx, page.id, p),
+        PageKind::Mine(p) => my_channels::view(state, cx, page.id, p),
         PageKind::Media(p) => media::view(state, cx, page.id, p),
     };
     toasts(cx, &state.toasts, |s| &mut s.toasts);

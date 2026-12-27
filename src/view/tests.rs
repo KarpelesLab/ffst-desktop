@@ -563,3 +563,253 @@ fn the_icon_draws() {
         icon.save_png(dir.join("icon.png")).unwrap();
     }
 }
+
+/// Signed in as the owner of the sample channel and of another.
+fn owner_app() -> App<State> {
+    let mut app = app();
+    app.state_mut().account = Account::SignedIn {
+        user: Some(User { name: "Ada".into() }),
+        kept: Kept::Stored,
+    };
+    app.state_mut().mine = Loadable::Ready(vec![
+        Channel {
+            created: crate::format::now() - 86_400 * 800,
+            ..channel()
+        },
+        Channel {
+            id: "chan-2".into(),
+            key: "second".into(),
+            name: "Second Channel".into(),
+            ..Channel::default()
+        },
+    ]);
+    app
+}
+
+/// Click the last text field of the window: a dialog's, over the page.
+fn click_last_field(app: &mut App<State>) -> bool {
+    app.render_once();
+    let tree = app.accessibility_tree().expect("a tree");
+    let fields = tree
+        .descendants()
+        .into_iter()
+        .filter(|n| n.role == Role::TextField)
+        .count();
+    click_field(app, fields - 1)
+}
+
+#[test]
+fn my_channels_lists_them_and_makes_and_deletes_one() {
+    let mut app = owner_app();
+    app.state_mut().open_mine();
+    let id = app.state().top().id;
+    shot(&mut app, "my-channels");
+    assert!(app.find_text("My channels").is_some());
+    assert!(app.find_text("Sample Channel").is_some());
+    assert!(app.find_text("@sample · created 2 years ago").is_some());
+    assert!(app.find_text("Second Channel").is_some());
+
+    // A channel opens as anyone sees it, or where it is managed.
+    assert!(app.click(Role::Button, "View Second Channel"));
+    let PageKind::Channel(page) = top(&app) else {
+        panic!("not the channel: {:?}", top(&app));
+    };
+    assert_eq!(
+        (page.key.as_str(), page.tab),
+        ("second", ChannelTab::Videos)
+    );
+    app.state_mut().back();
+    assert!(app.click(Role::Button, "Manage Sample Channel"));
+    let PageKind::Channel(page) = top(&app) else {
+        panic!("not the channel: {:?}", top(&app));
+    };
+    assert_eq!((page.key.as_str(), page.tab), ("sample", ChannelTab::All));
+    app.state_mut().back();
+
+    // A new one, by its name.
+    assert!(app.click(Role::Button, "New channel"));
+    shot(&mut app, "my-channels-new");
+    assert!(click_last_field(&mut app));
+    assert!(app.type_text("Third Channel"));
+    assert!(app.click(Role::Button, "Create"));
+    let PageKind::Mine(page) = top(&app) else {
+        unreachable!()
+    };
+    assert!(page.busy && page.name.text() == "Third Channel");
+    app.state_mut().channel_created(
+        id,
+        Ok(Channel {
+            id: "chan-3".into(),
+            key: "third".into(),
+            name: "Third Channel".into(),
+            ..Channel::default()
+        }),
+    );
+    shot(&mut app, "my-channels-made");
+    assert!(app.find(Role::Button, "Manage Third Channel").is_some());
+    assert!(app.find(Role::Button, "Create").is_none());
+
+    // Deleting asks for the channel's name first.
+    assert!(app.click(Role::Button, "Delete Second Channel"));
+    shot(&mut app, "my-channels-delete");
+    assert!(app.find_text("Delete channel").is_some());
+    app.click(Role::Button, "Delete channel");
+    let PageKind::Mine(page) = top(&app) else {
+        unreachable!()
+    };
+    assert!(!page.busy);
+    assert!(click_last_field(&mut app));
+    assert!(app.type_text("Second Channel"));
+    assert!(app.click(Role::Button, "Delete channel"));
+    let PageKind::Mine(page) = top(&app) else {
+        unreachable!()
+    };
+    assert!(page.busy);
+    app.state_mut().channel_deleted(id, "chan-2", Ok(()));
+    app.render_once();
+    assert!(app.find(Role::Button, "Manage Second Channel").is_none());
+    assert!(app.find(Role::Button, "Manage Sample Channel").is_some());
+    assert!(!app.state().owns("chan-2"));
+}
+
+#[test]
+fn my_channels_says_when_there_is_none_or_no_answer() {
+    let mut app = owner_app();
+    app.state_mut().mine = Loadable::Ready(Vec::new());
+    app.state_mut().open_mine();
+    shot(&mut app, "my-channels-none");
+    assert!(app.find_text("You have no channel yet.").is_some());
+    assert!(app.find(Role::Button, "New channel").is_some());
+
+    app.state_mut().mine = Loadable::Failed("Couldn't reach ff.st.".into());
+    app.render_once();
+    assert!(app.find_text("Couldn't reach ff.st.").is_some());
+    assert!(app.click(Role::Button, "Try again"));
+    assert_eq!(app.state().mine, Loadable::Loading);
+}
+
+#[test]
+fn a_channels_owner_sees_all_of_its_media_and_its_settings() {
+    let mut app = owner_app();
+    app.state_mut().open_channel("sample");
+    let id = app.state().top().id;
+    if let Some(PageKind::Channel(page)) = app.state_mut().pages.last_mut().map(|p| &mut p.kind) {
+        page.channel = Loadable::Ready(channel());
+    }
+    app.state_mut().videos_loaded(id, 0, videos(1..4, 1));
+    app.render_once();
+    assert!(app.find_text("Public videos").is_some());
+    assert!(app.click(Role::Button, "All videos"));
+    let PageKind::Channel(page) = top(&app) else {
+        unreachable!()
+    };
+    assert!(page.tab == ChannelTab::All && page.owner.all.loading);
+
+    let listed = |n: u32, visibility: &str, status: &str| Media {
+        visibility: visibility.into(),
+        status: status.into(),
+        ..media(n)
+    };
+    app.state_mut().all_loaded(
+        id,
+        0,
+        Ok(ApiPage {
+            items: vec![
+                listed(1, "public", "valid"),
+                listed(2, "private", "valid"),
+                listed(3, "unlisted", "processing"),
+            ],
+            pages: 1,
+            total: 3,
+        }),
+    );
+    shot(&mut app, "channel-all-videos");
+    assert!(app.find_text("3 videos").is_some());
+    // Each row says who can see its media, and whether it is ready.
+    let row = |n: u32, standing: &str| format!("{}, {standing}", media(n).name);
+    assert!(app.find(Role::Button, &row(1, "Public")).is_some());
+    assert!(app.find(Role::Button, &row(2, "Private")).is_some());
+    let unready = row(3, "Unlisted, Not ready (processing)");
+    assert!(app.find(Role::Button, &unready).is_some());
+
+    // Only those no playlist holds: the list starts over.
+    assert!(app.click(Role::Button, "Not in a playlist"));
+    let PageKind::Channel(page) = top(&app) else {
+        unreachable!()
+    };
+    assert!(page.owner.all.items.is_empty() && page.owner.all.loading);
+    app.state_mut().all_loaded(
+        id,
+        1,
+        Ok(ApiPage {
+            items: vec![listed(2, "private", "valid")],
+            pages: 1,
+            total: 1,
+        }),
+    );
+    assert!(click_card(&mut app, &row(2, "Private")));
+    let PageKind::Media(page) = top(&app) else {
+        panic!("the row didn't open its media: {:?}", top(&app));
+    };
+    assert_eq!(page.key, "key2");
+    app.state_mut().back();
+
+    // A failure there is tried again there.
+    app.state_mut()
+        .set_playlist_filter(id, crate::api::InPlaylist::Yes);
+    app.state_mut()
+        .all_loaded(id, 2, Err(crate::api::Error::new("Couldn't reach ff.st.")));
+    app.render_once();
+    assert!(app.find_text("Couldn't reach ff.st.").is_some());
+    assert!(app.click(Role::Button, "Try again"));
+    let PageKind::Channel(page) = top(&app) else {
+        unreachable!()
+    };
+    assert!(page.owner.all.loading && page.owner.all.error.is_none());
+
+    // Its settings: the name can be changed.
+    assert!(app.click(Role::Button, "Settings"));
+    shot(&mut app, "channel-settings");
+    assert!(app.find_text("https://ff.st/@sample").is_some());
+    assert!(app.find(Role::Button, "Upload icon…").is_some());
+    assert!(app.find(Role::Button, "Upload banner…").is_some());
+    assert!(app.click(Role::Button, "Rename"));
+    shot(&mut app, "channel-renaming");
+    assert!(click_last_field(&mut app));
+    assert!(app.type_text(" II"));
+    assert!(app.click(Role::Button, "Save"));
+    let PageKind::Channel(page) = top(&app) else {
+        unreachable!()
+    };
+    assert!(page.owner.saving);
+    assert_eq!(page.owner.name.text(), "Sample Channel II");
+    app.state_mut()
+        .channel_renamed(id, "chan-1", "Sample Channel II".into(), Ok(()));
+    app.render_once();
+    assert!(app.find(Role::Button, "Rename").is_some());
+    assert_eq!(app.state().title(), "Sample Channel II - FF.ST");
+    assert_eq!(
+        app.state().mine.ready().unwrap()[0].name,
+        "Sample Channel II"
+    );
+}
+
+#[test]
+fn a_channel_of_someone_else_has_no_owners_tabs() {
+    let mut app = owner_app();
+    app.state_mut().mine = Loadable::Ready(Vec::new());
+    app.state_mut().open_channel("sample");
+    let id = app.state().top().id;
+    if let Some(PageKind::Channel(page)) = app.state_mut().pages.last_mut().map(|p| &mut p.kind) {
+        page.channel = Loadable::Ready(channel());
+        // Left on the owner's tab by who was its owner.
+        page.tab = ChannelTab::All;
+    }
+    app.state_mut().videos_loaded(id, 0, videos(1..4, 1));
+    app.render_once();
+    assert!(app.find_text("Videos").is_some());
+    assert!(app.find_text("All videos").is_none());
+    assert!(app.find_text("Settings").is_none());
+    // The public videos show instead.
+    assert!(click_card(&mut app, &media(2).name));
+}

@@ -18,6 +18,9 @@ use crate::images::Images;
 use crate::player::{self, Player, Quality};
 use crate::route::{self, Route};
 
+mod channels;
+pub use channels::{MinePage, Owner};
+
 /// The search field's key, to give it the keyboard by.
 pub const SEARCH_FIELD: &str = "search";
 /// The video's picture's: it takes the player's keys.
@@ -111,6 +114,9 @@ pub struct FeedPage {
 pub enum ChannelTab {
     Videos,
     Playlists,
+    /// For the channel's owner: all of its media, and its settings.
+    All,
+    Settings,
 }
 
 #[derive(Debug)]
@@ -123,6 +129,8 @@ pub struct ChannelPage {
     pub videos: Videos,
     /// Loaded the first time the tab is shown.
     pub playlists: Option<Loadable<Vec<Playlist>>>,
+    /// What the page holds for the channel's owner.
+    pub owner: Owner,
 }
 
 #[derive(Debug)]
@@ -264,6 +272,8 @@ pub enum PageKind {
     Media(MediaPage),
     Playlist(PlaylistPage),
     Following(FollowingPage),
+    /// The signed-in user's own channels.
+    Mine(MinePage),
 }
 
 /// A page on the navigation stack.
@@ -568,6 +578,7 @@ impl State {
             sort: Sort::Latest,
             videos: Videos::new(),
             playlists: None,
+            owner: Owner::new(),
         }));
         self.load_channel(id);
     }
@@ -595,6 +606,7 @@ impl State {
             PageKind::Playlist(p) if p.described => Some(p.playlist.name.as_str()),
             PageKind::Playlist(p) => Some(p.playlist.key.as_str()),
             PageKind::Following(_) => Some("Following"),
+            PageKind::Mine(_) => Some("My channels"),
         };
         match page {
             Some(page) if !page.is_empty() => format!("{page} - FF.ST"),
@@ -800,6 +812,7 @@ impl State {
                 p.channels = Loadable::Loading;
                 self.load_following(page_id);
             }
+            PageKind::Mine(_) => self.refresh_mine(),
         }
     }
 
@@ -819,6 +832,7 @@ impl State {
                 s.load_videos(page_id);
                 // The tab it shows may be waiting for the channel too.
                 s.set_channel_tab(page_id, tab);
+                s.load_owner(page_id);
             },
         );
     }
@@ -838,6 +852,7 @@ impl State {
             PageKind::Channel(p) => {
                 p.videos.start_over();
                 p.playlists = None;
+                p.owner.start_over();
                 if p.channel.ready().is_none() {
                     p.channel = Loadable::Loading;
                 }
@@ -850,6 +865,7 @@ impl State {
                 self.load_media(id);
             }
             PageKind::Following(_) => self.load_following(id),
+            PageKind::Mine(_) => self.refresh_mine(),
         }
     }
 
@@ -949,7 +965,6 @@ impl State {
 
     /// Whether the channel with this id or key is one of the signed-in
     /// user's own: one they can upload to and manage.
-    #[allow(dead_code)] // until the pages that manage a channel use it
     pub fn owns(&self, channel: &str) -> bool {
         self.mine
             .ready()
@@ -967,6 +982,7 @@ impl State {
         self.run(Api::my_channels, move |s, result| {
             if s.api.same_session(&api) {
                 s.mine = result.into();
+                s.owners_known();
             }
         });
     }
@@ -981,7 +997,7 @@ impl State {
         // Nobody's list of followed channels can stay up.
         if !self.signed_in() {
             self.pages
-                .retain(|p| !matches!(p.kind, PageKind::Following(_)));
+                .retain(|p| !matches!(p.kind, PageKind::Following(_) | PageKind::Mine(_)));
         }
         let ids: Vec<u64> = self.pages.iter().map(|p| p.id).collect();
         for id in ids {

@@ -3,8 +3,10 @@
 
 use stipple::prelude::*;
 
-use super::{PAD, avatar, caption, centered, failure, follow_button, link, loading, videos};
-use crate::api::{Channel, Playlist};
+use super::{
+    PAD, avatar, caption, centered, failure, follow_button, link, loading, my_channels, videos,
+};
+use crate::api::{Channel, InPlaylist, Playlist};
 use crate::app::{ChannelPage, ChannelTab, FollowingPage, Loadable, PlaylistPage, State};
 use crate::format;
 
@@ -43,29 +45,57 @@ pub fn view(state: &State, cx: &mut Cx<State>, page_id: u64, page: &ChannelPage)
     .align(Align::Start, Align::Center)
     .padding(Insets::new(theme.spacing.md, PAD, 0.0, PAD));
 
-    let selected = usize::from(page.tab == ChannelTab::Playlists);
+    // Its owner also has all of its media, and its settings. The page may
+    // have been left on one of those by who isn't its owner (any more).
+    let owner = state.owns(&channel.id);
+    let shown: &[(ChannelTab, &str)] = if owner {
+        &[
+            (ChannelTab::Videos, "Public videos"),
+            (ChannelTab::All, "All videos"),
+            (ChannelTab::Playlists, "Playlists"),
+            (ChannelTab::Settings, "Settings"),
+        ]
+    } else {
+        &[
+            (ChannelTab::Videos, "Videos"),
+            (ChannelTab::Playlists, "Playlists"),
+        ]
+    };
+    let selected = shown.iter().position(|(tab, _)| *tab == page.tab);
+    let tab = shown[selected.unwrap_or(0)].0;
+    let labels: Vec<&str> = shown.iter().map(|(_, label)| *label).collect();
+    let choices: Vec<ChannelTab> = shown.iter().map(|(tab, _)| *tab).collect();
     let mut bar = vec![tabs(
         cx,
-        &["Videos", "Playlists"],
-        selected,
-        move |s: &mut State, i| {
-            let tab = if i == 0 {
-                ChannelTab::Videos
-            } else {
-                ChannelTab::Playlists
-            };
-            s.set_channel_tab(page_id, tab)
-        },
+        &labels,
+        selected.unwrap_or(0),
+        move |s: &mut State, i| s.set_owner_tab(page_id, choices[i]),
     )];
     bar.push(spacer());
-    if page.tab == ChannelTab::Videos {
-        bar.push(videos::sort_tabs(cx, page_id, page.sort));
+    match tab {
+        ChannelTab::Videos => bar.push(videos::sort_tabs(cx, page_id, page.sort)),
+        ChannelTab::All => {
+            let all = &page.owner.all;
+            if all.page > 0 {
+                bar.push(caption(cx, format::plural(all.total, "video", "videos")));
+            }
+            let filters = InPlaylist::ALL.map(InPlaylist::label);
+            let chosen = InPlaylist::ALL
+                .iter()
+                .position(|f| *f == page.owner.filter)
+                .unwrap_or(0);
+            bar.push(tabs(cx, &filters, chosen, move |s: &mut State, i| {
+                s.set_playlist_filter(page_id, InPlaylist::ALL[i])
+            }));
+        }
+        ChannelTab::Playlists | ChannelTab::Settings => {}
     }
     let bar = row(bar)
+        .gap(theme.spacing.md)
         .align(Align::Start, Align::Center)
         .padding(Insets::new(theme.spacing.md, PAD, theme.spacing.sm, PAD));
 
-    let body = match page.tab {
+    let body = match tab {
         ChannelTab::Videos => videos::grid(state, cx, page_id, &page.videos, false),
         ChannelTab::Playlists => match &page.playlists {
             None | Some(Loadable::Loading) => loading(cx),
@@ -73,6 +103,8 @@ pub fn view(state: &State, cx: &mut Cx<State>, page_id: u64, page: &ChannelPage)
             Some(Loadable::Ready(list)) if list.is_empty() => centered(label(cx, "No playlists.")),
             Some(Loadable::Ready(list)) => playlists(state, cx, channel, list),
         },
+        ChannelTab::All => my_channels::all_videos(state, cx, page_id, page),
+        ChannelTab::Settings => my_channels::settings(state, cx, page_id, page, channel),
     };
     column(vec![head, bar, body]).grow(1.0)
 }
