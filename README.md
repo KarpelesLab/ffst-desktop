@@ -33,6 +33,9 @@ and [rsurl](https://github.com/KarpelesLab/rsurl) (HTTP).
   made of its file, and their streams' titles.
 - A video the platform is still encoding says so, and plays once it is
   ready.
+- Signed in: add videos to your channels (Account, Upload): files chosen
+  or dropped on the page, sent three at a time, and links (a file's
+  address, a magnet link) that ff.st fetches by itself.
 
 Signing in happens in your browser: the app opens the site's sign-in page
 and carries on once you approved it there. The token is kept in the OS's
@@ -136,6 +139,7 @@ render, as PNGs.
 | `src/player.rs` | a stream playing: choosing the rendition, fetching and feeding segments |
 | `src/app.rs` | the state: the pages open, what each has loaded, who is signed in |
 | `src/route.rs` | addresses on the site, and the pages they lead to |
+| `src/titles.rs` | a video's title out of a file's or a link's name |
 | `src/view/` | the window |
 
 ## License
