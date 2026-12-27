@@ -224,6 +224,10 @@ pub enum Kept {
 
 /// Keep `token` for the next run.
 pub fn save(token: &Token) -> Kept {
+    // A test's sign-in is nobody's: it never reaches the store.
+    if cfg!(test) {
+        return Kept::SessionOnly;
+    }
     let store = secure_store();
     let saved = match store.set(STORE_KEY, &token_json(token, true)) {
         // The refresh token alone gets a new access token on the next run.
@@ -245,6 +249,9 @@ pub fn save(token: &Token) -> Kept {
 /// or it no longer works. This blocks: on the keyring, which may ask for its
 /// password, and on the platform when the access token wasn't kept.
 pub fn restore() -> Option<Token> {
+    if cfg!(test) {
+        return None;
+    }
     let bytes = match secure_store().get(STORE_KEY) {
         Ok(bytes) => bytes?,
         Err(e) => {
@@ -270,6 +277,11 @@ pub fn restore() -> Option<Token> {
 
 /// Forget the kept token (signing out).
 pub fn forget() {
+    // Nor does a test's sign-out remove the sign-in kept by the app the
+    // user runs.
+    if cfg!(test) {
+        return;
+    }
     if let Err(e) = secure_store().remove(STORE_KEY) {
         eprintln!("ffst-desktop: the saved sign-in couldn't be removed: {e}");
     }
