@@ -16,6 +16,11 @@ and [rsurl](https://github.com/KarpelesLab/rsurl) (HTTP).
   playlists included.
 - A video's page: the video playing, what it is, its channel, its comments.
 - A channel's page: its videos and its playlists.
+- A playlist's page: its videos in their order, and what it is about on
+  other sites. A video opened from it plays the playlist through: the list
+  shows under the video, with the one before and the next a button away,
+  and the next starts when one ends. `@channel/~playlist/3` (or a link to
+  it) opens the third that way.
 - Signed in: like videos, follow channels, comment, and the list of channels
   you follow. Your content preferences on the site apply to the feeds.
 - Signed in, your own channels ("My channels" in the Account menu): make
@@ -36,6 +41,14 @@ and [rsurl](https://github.com/KarpelesLab/rsurl) (HTTP).
 - Signed in: add videos to your channels (Account, Upload): files chosen
   or dropped on the page, sent three at a time, and links (a file's
   address, a magnet link) that ff.st fetches by itself.
+
+On your own channels, signed in: all of a channel's playlists (the unlisted
+and the private ones too), a new one, and on a playlist's page its name, who
+sees it, its videos (add some of the channel's, take some out, move them
+with Up and Down or by dragging one onto the place it should take), a find
+and replace over its videos' titles, and its links to IMDb, TMDB, TheTVDB,
+MyAnimeList, AniList and Kitsu. A video of yours has "Add to playlist" on
+its page.
 
 Signing in happens in your browser: the app opens the site's sign-in page
 and carries on once you approved it there. The token is kept in the OS's
@@ -132,12 +145,12 @@ render, as PNGs.
 
 | | |
 |---|---|
-| `src/api.rs` | the REST calls and the objects they return |
+| `src/api.rs` | the REST calls and the objects they return (`src/api/playlists.rs`: playlists) |
 | `src/auth.rs` | signing in, and keeping the token |
 | `src/images.rs` | pictures from the network: fetched and decoded on worker threads, cached |
 | `src/hls.rs` | reading HLS playlists |
 | `src/player.rs` | a stream playing: choosing the rendition, fetching and feeding segments |
-| `src/app.rs` | the state: the pages open, what each has loaded, who is signed in |
+| `src/app.rs` | the state: the pages open, what each has loaded, who is signed in (`src/app/playlists.rs`: playlists) |
 | `src/route.rs` | addresses on the site, and the pages they lead to |
 | `src/titles.rs` | a video's title out of a file's or a link's name |
 | `src/view/` | the window |
