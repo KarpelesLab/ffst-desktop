@@ -2013,3 +2013,112 @@ fn what_stands_over_the_picture_is_reached_by_role() {
     app.click_at(picture.bounds.center());
     assert!(playing(&app));
 }
+
+fn chapter(kind: &str, position: f64, name: &str) -> crate::api::manage::Chapter {
+    crate::api::manage::Chapter {
+        id: format!("chmch-{position}"),
+        kind: kind.into(),
+        position,
+        name: name.into(),
+    }
+}
+
+/// A media page playing (see [`playing_app`]) a video of 25 minutes marked
+/// as an episode is: an opening, its content, an ending.
+fn episode_app() -> (App<State>, u64) {
+    let (mut app, id) = playing_app(1500);
+    if let Some(PageKind::Media(page)) = app.state_mut().pages.last_mut().map(|p| &mut p.kind) {
+        page.chapters = vec![
+            chapter("content", 0.0, ""),
+            chapter("opening", 60.0, ""),
+            chapter("content", 150.0, "The heist"),
+            chapter("ending", 1300.0, ""),
+        ];
+    }
+    (app, id)
+}
+
+/// Where the video of the media page showing is, in seconds, once it is
+/// at `expected` or a moment has passed: a seek is taken by the video's
+/// own thread, a moment after it is asked.
+fn position(app: &App<State>, expected: f64) -> f64 {
+    let video = &media_page(app).player().expect("a player").video;
+    for _ in 0..200 {
+        if video.position().as_secs_f64() == expected {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    video.position().as_secs_f64()
+}
+
+/// The video stays at `seconds`: nothing took it elsewhere a moment ago.
+fn stays(app: &App<State>, seconds: f64) -> bool {
+    std::thread::sleep(Duration::from_millis(60));
+    position(app, seconds) == seconds
+}
+
+/// Take the video to `seconds`, and have the app see it there.
+fn seek(app: &mut App<State>, seconds: f64) {
+    let video = &media_page(app).player().expect("a player").video;
+    video.seek(Duration::from_secs_f64(seconds));
+    assert_eq!(position(app, seconds), seconds);
+    let id = app.state().top().id;
+    app.state_mut().playback_tick(id);
+    app.render_once();
+}
+
+#[test]
+fn the_chapter_playing_is_named_and_an_opening_has_its_way_past() {
+    let (mut app, _) = episode_app();
+    assert!(app.find_text("•  Content").is_some());
+    assert!(app.find(Role::Button, "Skip Opening").is_none());
+
+    seek(&mut app, 61.0);
+    shot(&mut app, "stage-opening");
+    assert!(app.find_text("•  Opening").is_some());
+    assert!(app.click(Role::Button, "Skip Opening"));
+    assert_eq!(position(&app, 150.0), 150.0);
+    app.render_once();
+    assert!(app.find_text("•  The heist").is_some());
+    assert!(app.find(Role::Button, "Skip Opening").is_none());
+
+    // The ending is all that is left, and no video follows: nothing to
+    // skip to.
+    seek(&mut app, 1301.0);
+    assert!(app.find_text("•  Ending").is_some());
+    assert!(app.find(Role::Button, "Skip Ending").is_none());
+    assert!(app.find(Role::Button, "Next Episode").is_none());
+
+    // The stats say where it is.
+    let id = app.state().top().id;
+    let stats = app.state().stats(id);
+    let chapter = stats.iter().find(|(name, _)| *name == "Chapter").unwrap();
+    assert_eq!(chapter.1, "Ending (ending, 4 of 4)");
+}
+
+#[test]
+fn openings_are_skipped_without_asking_where_the_profile_says() {
+    let settings = |autoskip: &str| crate::api::Settings {
+        autoskip: autoskip.into(),
+        ..Default::default()
+    };
+    let (mut app, _) = episode_app();
+    media_page(&app).player().unwrap().video.play();
+
+    // As the site has it for nobody (after the first episode), a video
+    // played alone shows its opening.
+    seek(&mut app, 61.0);
+    assert!(stays(&app, 61.0));
+    app.state_mut().keep_settings(settings("never"));
+    seek(&mut app, 62.0);
+    assert!(stays(&app, 62.0));
+
+    app.state_mut().keep_settings(settings("always"));
+    seek(&mut app, 61.0);
+    assert_eq!(position(&app, 150.0), 150.0);
+    // Gone back to, it plays: the button is there for it.
+    seek(&mut app, 61.0);
+    assert!(stays(&app, 61.0));
+    assert!(app.find(Role::Button, "Skip Opening").is_some());
+}

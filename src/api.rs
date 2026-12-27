@@ -220,6 +220,8 @@ pub struct Watch {
     /// The languages the viewer watches in (none for nobody), the
     /// preferred first: what its sound and subtitles are chosen by.
     pub languages: Vec<ProfileLanguage>,
+    /// The parts its publisher marked along it, in the video's order.
+    pub chapters: Vec<manage::Chapter>,
 }
 
 /// A subtitle track of a media: a file beside its stream.
@@ -622,7 +624,21 @@ fn watch(v: &Value) -> Option<Watch> {
         subtitles: files.clone().filter_map(subtitle).collect(),
         fonts: files.filter_map(font).collect(),
         languages: preferences::profile_languages(Some(&v["Profile_Languages"])),
+        chapters: chapters(&v["Chapters"]),
     })
+}
+
+/// A media's chapters as the answer to watching it carries them: in the
+/// video's order, whatever order they come in.
+fn chapters(v: &Value) -> Vec<manage::Chapter> {
+    let mut chapters = list(Some(v), |c| manage::Chapter {
+        id: text(c, "Channel_Media_Chapter__"),
+        kind: text(c, "Type"),
+        position: number(&c["Position"]),
+        name: text(c, "Name"),
+    });
+    chapters.sort_by(|a, b| a.position.total_cmp(&b.position));
+    chapters
 }
 
 /// A subtitle file of the kinds the app shows. The platform also has
@@ -729,6 +745,29 @@ mod tests {
         // None: nothing to show, nothing to fetch.
         let w = watch(&json!({"Urls": {"original": "https://x/m"}})).unwrap();
         assert!(w.subtitles.is_empty() && w.fonts.is_empty());
+    }
+
+    /// The chapters as the site's player takes them: `Position` a string
+    /// of seconds, `Name` null where the type says it all.
+    #[test]
+    fn a_watch_answer_carries_the_chapters_in_the_videos_order() {
+        let w = watch(&json!({
+            "Urls": {"original": "https://x/master.m3u8"},
+            "Chapters": [
+                {"Channel_Media_Chapter__": "chmch-2", "Position": "90.5", "Type": "content", "Name": "Part one"},
+                {"Channel_Media_Chapter__": "chmch-1", "Position": "0", "Type": "opening", "Name": null},
+            ],
+        }))
+        .unwrap();
+        let read: Vec<_> = w
+            .chapters
+            .iter()
+            .map(|c| (c.kind.as_str(), c.position, c.name.as_str()))
+            .collect();
+        assert_eq!(read, [("opening", 0.0, ""), ("content", 90.5, "Part one")]);
+        // As it comes for a video with none.
+        let w = watch(&json!({"Urls": {"original": "https://x/m"}, "Chapters": []})).unwrap();
+        assert!(w.chapters.is_empty());
     }
 
     #[test]

@@ -8,10 +8,20 @@ use stipple::prelude::*;
 use super::{PageKind, Playback, State, VIDEO};
 use crate::api::{self, Media};
 use crate::player::{self, Player, Quality};
+use crate::timeline::{self, Skip};
 
-/// A video opened, with the subtitle tracks and the fonts of its media,
-/// and which of the tracks the viewer's languages ask for.
-type Playing = (Player, Vec<api::Subtitle>, Vec<String>, Option<usize>);
+/// A video opened, and what its media came with.
+pub(super) struct Opened {
+    player: Player,
+    /// The media's subtitle tracks, and the fonts they are typeset in.
+    subtitles: Vec<api::Subtitle>,
+    fonts: Vec<String>,
+    /// Which of the tracks the viewer's languages ask for.
+    subtitle: Option<usize>,
+    chapters: Vec<api::manage::Chapter>,
+    /// The viewer's playback settings, when they had to be asked for.
+    settings: Option<api::Settings>,
+}
 
 /// A subtitle track read, as the video takes it.
 enum Loaded {
@@ -50,6 +60,21 @@ fn load_subtitles(track: &api::Subtitle, fonts: &[String]) -> Result<Loaded, Str
 }
 
 impl State {
+    /// How videos play for whoever is signed in: their profile's settings
+    /// once known, and until then, as for nobody, what the site means by
+    /// none.
+    pub fn settings(&self) -> api::Settings {
+        match &self.settings {
+            Some((api, settings)) if api.same_session(&self.api) => settings.clone(),
+            _ => api::Settings::default(),
+        }
+    }
+
+    /// The signed-in user's settings are these.
+    pub(crate) fn keep_settings(&mut self, settings: api::Settings) {
+        self.settings = Some((self.api.clone(), settings));
+    }
+
     /// Play the media of page `page_id`: ask the platform for its stream
     /// (which counts the view), read it, and start. Asked again (after an
     /// error), it goes on from where the video was. `adult` says the
@@ -79,10 +104,17 @@ impl State {
         p.playback = Playback::Starting;
         let (channel, key) = (p.channel.clone(), p.key.clone());
         let (volume, muted, speed, box_height) = options;
+        // Their settings are asked for with the first video they play.
+        let known = matches!(&self.settings, Some((api, _)) if api.same_session(&self.api));
         self.run(
             move |api| {
+                let settings = match api.signed_in() && !known {
+                    true => api.preferences().ok().map(|profile| profile.settings),
+                    false => None,
+                };
                 let watch = api.watch(&channel, &key, adult)?;
                 let files = (watch.subtitles.clone(), watch.fonts.clone());
+                let chapters = watch.chapters.clone();
                 // Nobody's languages are nobody's: the stream's own sound,
                 // and the first subtitles.
                 let languages = match api.signed_in() {
@@ -90,6 +122,12 @@ impl State {
                     false => Vec::new(),
                 };
                 let start = resume.unwrap_or(Duration::from_secs_f64(watch.position.max(0.0)));
+                // A video that opens on its publisher's logo starts after
+                // it, as on the site (unless it goes on from further).
+                let start = match timeline::after_intro(&chapters) {
+                    Some(after) if start.as_secs_f64() < after => Duration::from_secs_f64(after),
+                    _ => start,
+                };
                 let report = {
                     let api = api.clone();
                     move |at: Duration, seconds: u64| {
@@ -112,28 +150,51 @@ impl State {
                     languages: api::sound_languages(&languages),
                     speed,
                     notify: Box::new(move || {
-                        handle.update(move |s: &mut State| s.playback_changed(page_id))
+                        handle.update(move |s: &mut State| s.playback_tick(page_id))
                     }),
                     report: Box::new(report),
                 };
                 let player =
                     Player::open(&watch.stream, start, options).map_err(api::Error::new)?;
                 let subtitle = api::subtitle_for(&languages, player.sound_language(), &files.0);
-                Ok((player, files.0, files.1, subtitle))
+                Ok(Opened {
+                    player,
+                    subtitles: files.0,
+                    fonts: files.1,
+                    subtitle,
+                    chapters,
+                    settings,
+                })
             },
             move |s, result| s.playback_ready(page_id, result),
         );
     }
 
-    fn playback_ready(&mut self, page_id: u64, result: api::Result<Playing>) {
+    fn playback_ready(&mut self, page_id: u64, result: api::Result<Opened>) {
         let showing = self.top().id == page_id;
         let subtitles_off = self.subtitles_off;
+        if let Ok(Opened {
+            settings: Some(settings),
+            ..
+        }) = &result
+        {
+            self.keep_settings(settings.clone());
+        }
         // (A page closed meanwhile: the player closes with `result`.)
         let Some(p) = self.media_page(page_id) else {
             return;
         };
         p.playback = match result {
-            Ok((player, subtitles, fonts, subtitle)) => {
+            Ok(Opened {
+                player,
+                subtitles,
+                fonts,
+                subtitle,
+                chapters,
+                ..
+            }) => {
+                p.chapters = chapters;
+                p.skipped.clear();
                 if showing {
                     player.video.play();
                 }
@@ -215,6 +276,72 @@ impl State {
         let length = player.video.duration().unwrap_or(Duration::MAX);
         let at = (player.video.position().as_secs_f64() + seconds).max(0.0);
         player.video.seek(Duration::from_secs_f64(at).min(length));
+    }
+
+    /// The way past the opening or the ending playing on page `page_id`,
+    /// when there is one: what its Skip button offers.
+    pub fn skip_offered(&self, page_id: u64) -> Option<Skip> {
+        let page = self.pages.iter().find(|p| p.id == page_id)?;
+        let PageKind::Media(p) = &page.kind else {
+            return None;
+        };
+        let at = p.player()?.video.position().as_secs_f64();
+        let has_next = p
+            .queue
+            .as_ref()
+            .is_some_and(|q| q.neighbour(true).is_some());
+        timeline::skip(&p.chapters, at, has_next)
+    }
+
+    /// Take the way past what plays on page `page_id`.
+    pub fn skip(&mut self, page_id: u64) {
+        match self.skip_offered(page_id) {
+            Some(Skip::Opening(to) | Skip::Ending(to)) => {
+                if let Some(player) = self.media_page(page_id).and_then(|p| p.player()) {
+                    player.video.seek(Duration::from_secs_f64(to));
+                }
+            }
+            Some(Skip::Next) => self.queue_step(page_id, true),
+            None => {}
+        }
+    }
+
+    /// The video of page `page_id` says something changed (four times a
+    /// second at most while it plays): what follows its position is seen
+    /// to.
+    pub(crate) fn playback_tick(&mut self, page_id: u64) {
+        self.autoskip(page_id);
+        // (The playlists': at its end, the next video.)
+        self.playback_changed(page_id);
+    }
+
+    /// Take the video playing on page `page_id` past the opening or the
+    /// ending it is in, when the viewer's settings say to without asking
+    /// (see [`timeline::autoskips`]). Once for each: one gone back to
+    /// plays.
+    fn autoskip(&mut self, page_id: u64) {
+        let setting = self.settings().autoskip;
+        let Some(p) = self.media_page(page_id) else {
+            return;
+        };
+        let Some(player) = p.player() else {
+            return;
+        };
+        let place = p.queue.as_ref().and_then(|queue| queue.at);
+        if !player.video.is_playing() || !timeline::autoskips(&setting, place) {
+            return;
+        }
+        let at = player.video.position().as_secs_f64();
+        let Some(chapter) = timeline::current(&p.chapters, at) else {
+            return;
+        };
+        if p.skipped.contains(&chapter) {
+            return;
+        }
+        if let Some(Skip::Opening(to) | Skip::Ending(to)) = timeline::skip(&p.chapters, at, false) {
+            player.video.seek(Duration::from_secs_f64(to));
+            p.skipped.push(chapter);
+        }
     }
 
     /// Every video open plays at the volume and silence the state says.
@@ -395,6 +522,17 @@ impl State {
             }),
             _ => None,
         };
+        let chapter = match timeline::current(&p.chapters, position.as_secs_f64()) {
+            Some(i) => format!(
+                "{} ({}, {} of {})",
+                timeline::label(&p.chapters[i]),
+                p.chapters[i].kind,
+                i + 1,
+                p.chapters.len()
+            ),
+            None if p.chapters.is_empty() => "none marked".into(),
+            None => "before the first".into(),
+        };
         vec![
             ("Video", format!("@{}/{}", p.channel, p.key)),
             ("Status", format!("{:?}", video.status())),
@@ -436,6 +574,7 @@ impl State {
                 },
             ),
             ("Subtitles", subtitles.unwrap_or_else(|| "none".into())),
+            ("Chapter", chapter),
             (
                 "App",
                 format!(

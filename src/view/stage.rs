@@ -12,12 +12,17 @@ use stipple::prelude::*;
 use stipple::video::{VideoStatus, video_view};
 
 use crate::api::Media;
+use crate::api::manage::Chapter;
 use crate::app::{MediaPage, Playback, State, VIDEO};
 use crate::format;
 use crate::player::Player;
+use crate::timeline::{self, Skip};
 
-/// The height of the bar of controls.
-pub const BAR: f64 = 44.0;
+/// The height of what is under the picture: the seek bar, and the
+/// controls under it.
+pub const BAR: f64 = SEEK + CONTROLS;
+const SEEK: f64 = 20.0;
+const CONTROLS: f64 = 44.0;
 const BAR_COLOR: Color = Color::rgb(12, 12, 14);
 
 /// The pictures on the controls.
@@ -165,6 +170,9 @@ pub fn stage(
     if page.stats && player.is_some() {
         layers.push(stats(state, cx, page_id));
     }
+    if let Some(skip) = state.skip_offered(page_id) {
+        layers.push(skip_button(cx, page_id, skip));
+    }
     let picture = match size {
         Some(_) => Element::layers(layers).height(picture_height),
         None => Element::layers(layers).grow(1.0),
@@ -232,6 +240,18 @@ fn stats(state: &State, cx: &mut Cx<State>, page_id: u64) -> Element {
         .padding(Insets::uniform(theme.spacing.md))
 }
 
+/// The way past an opening or an ending, in the picture's corner.
+fn skip_button(cx: &mut Cx<State>, page_id: u64, skip: Skip) -> Element {
+    let theme = *cx.theme();
+    let button = Button::new(skip.label())
+        .variant(Variant::Secondary)
+        .view(cx)
+        .on_tap(cx, move |s: &mut State| s.skip(page_id));
+    column(vec![row(vec![spacer(), button])])
+        .align(Align::End, Align::Stretch)
+        .padding(Insets::uniform(theme.spacing.md))
+}
+
 /// What went wrong, and a button that may put it right.
 fn problem(cx: &mut Cx<State>, why: &str, way: &str, page_id: u64, adult: bool) -> Element {
     let theme = *cx.theme();
@@ -255,8 +275,9 @@ fn fraction(at: Duration, length: Duration) -> f64 {
     }
 }
 
-/// The bar under the picture: play, where it is, the seek bar, the sound,
-/// the quality, the whole screen.
+/// What is under the picture: the seek bar, and under it play, where it
+/// is and in which chapter, the sound, the subtitles, the quality, the
+/// whole screen.
 fn controls(
     state: &State,
     cx: &mut Cx<State>,
@@ -272,6 +293,7 @@ fn controls(
     // A drag shows where it stands before the video is there.
     let played = page.scrub.unwrap_or_else(|| fraction(position, length));
     let buffered = fraction(video.buffered(), length);
+    let at = length.as_secs_f64() * played;
 
     let play = if video.is_playing() && video.status() != VideoStatus::Ended {
         icon_button(&icons.pause, "Pause")
@@ -283,12 +305,23 @@ fn controls(
     let time = Element::text(
         format!(
             "{} / {}",
-            format::duration(length.as_secs_f64() * played),
+            format::duration(at),
             format::duration(length.as_secs_f64())
         ),
         theme.typography.caption,
         Color::WHITE,
     );
+    // The chapter it is in, after the time.
+    let chapter = timeline::current(&page.chapters, at).map(|i| {
+        Element::text(
+            format!("•  {}", timeline::label(&page.chapters[i])),
+            theme.typography.caption,
+            Color::WHITE,
+        )
+        .ellipsis(Ellipsis::End)
+        .max_width(260.0)
+        .shrink(1.0)
+    });
 
     let sound = if state.muted || state.volume == 0.0 {
         icon_button(&icons.muted, "Unmute")
@@ -334,26 +367,75 @@ fn controls(
     }
     .on_tap(cx, State::toggle_fullscreen);
 
-    let mut parts = vec![
-        play,
-        time,
-        seek_bar(cx, page_id, played, buffered),
-        sound,
-        volume,
-    ];
+    let mut parts = vec![play, time];
+    parts.extend(chapter);
+    parts.extend([spacer(), sound, volume]);
     parts.extend(subtitles);
     parts.extend([quality, screen]);
-    row(parts)
+    let buttons = row(parts)
         .gap(theme.spacing.sm)
         .align(Align::Start, Align::Center)
+        .height(CONTROLS);
+    let seek = seek_bar(
+        cx,
+        page_id,
+        played,
+        buffered,
+        &page.chapters,
+        length.as_secs_f64(),
+    );
+    column(vec![seek, buttons])
         .padding(Insets::symmetric(theme.spacing.sm, 0.0))
         .height(BAR)
         .fill(BAR_COLOR)
 }
 
-/// The seek bar: how much has played over how much is fetched. A press or
-/// a drag moves the video.
-fn seek_bar(cx: &mut Cx<State>, page_id: u64, played: f64, buffered: f64) -> Element {
+/// The chapters along a seek bar `length` seconds long: each kind in its
+/// colour (the video's own content in none), and a mark where each starts.
+fn chapter_layers(chapters: &[Chapter], length: f64, thickness: f64) -> Vec<Element> {
+    if chapters.is_empty() || length <= 0.0 {
+        return Vec::new();
+    }
+    // Where each starts and ends, within the video.
+    let spans: Vec<(f64, f64)> = chapters
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let end = chapters.get(i + 1).map_or(length, |next| next.position);
+            (c.position.clamp(0.0, length), end.clamp(0.0, length))
+        })
+        .collect();
+    let mut colours = vec![spacer().grow(spans[0].0)];
+    let mut marks = vec![spacer().grow(spans[0].0)];
+    for (chapter, (start, end)) in chapters.iter().zip(spans) {
+        if start > 0.0 {
+            marks.push(
+                Element::boxed(BoxStyle::filled(Color::rgba(0, 0, 0, 204)))
+                    .width(2.0)
+                    .height(thickness),
+            );
+        }
+        marks.push(spacer().grow(end - start));
+        colours.push(match timeline::colour(&chapter.kind) {
+            Some((r, g, b)) => Element::boxed(BoxStyle::filled(Color::rgba(r, g, b, 230)))
+                .grow(end - start)
+                .height(thickness),
+            None => spacer().grow(end - start),
+        });
+    }
+    vec![row(colours), row(marks)]
+}
+
+/// The seek bar: how much has played over how much is fetched, and the
+/// chapters along it. A press or a drag moves the video.
+fn seek_bar(
+    cx: &mut Cx<State>,
+    page_id: u64,
+    played: f64,
+    buffered: f64,
+    chapters: &[Chapter],
+    length: f64,
+) -> Element {
     const THICKNESS: f64 = 6.0;
     let theme = *cx.theme();
     let part = |color: Color, of: f64| {
@@ -364,19 +446,25 @@ fn seek_bar(cx: &mut Cx<State>, page_id: u64, played: f64, buffered: f64) -> Ele
             spacer().grow(1.0 - of),
         ])
     };
-    let track = Element::layers(vec![
+    // As the site lays them: the chapters' colours under what has played,
+    // their marks over it.
+    let mut chapters = chapter_layers(chapters, length, THICKNESS);
+    let marks = chapters.pop();
+    let mut layers = vec![
         Element::boxed(BoxStyle::filled(Color::rgba(255, 255, 255, 46))),
         part(Color::rgba(255, 255, 255, 92), buffered.max(played)),
-        part(theme.palette.primary, played),
-    ])
-    .height(THICKNESS)
-    .radius(THICKNESS / 2.0)
-    .clip();
+    ];
+    layers.extend(chapters);
+    layers.push(part(theme.palette.primary, played));
+    layers.extend(marks);
+    let track = Element::layers(layers)
+        .height(THICKNESS)
+        .radius(THICKNESS / 2.0)
+        .clip();
     // A taller box around the thin track, to press.
     column(vec![track])
         .align(Align::Center, Align::Stretch)
-        .height(28.0)
-        .grow(1.0)
+        .height(SEEK)
         .role(Role::Slider)
         .a11y_label("Position")
         .cursor(CursorIcon::Pointer)

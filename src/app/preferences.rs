@@ -239,7 +239,9 @@ impl State {
                 page.show(&preferences.profile.settings);
                 page.add.set_selected(None);
                 let profile = preferences.profile.id.clone();
+                let settings = preferences.profile.settings.clone();
                 page.preferences = Loadable::Ready(preferences);
+                self.keep_settings(settings);
                 // The lists were made without it if it wasn't known when
                 // they were (the platform didn't answer at sign-in).
                 if !profile.is_empty() && self.profile.as_deref() != Some(&profile) {
@@ -305,6 +307,8 @@ impl State {
                 preferences.profile.settings = profile.settings;
                 let settings = preferences.profile.settings.clone();
                 page.show(&settings);
+                // The videos play by them from now on.
+                self.keep_settings(settings);
                 self.toast("Your preferences are saved.", ToastKind::Success);
                 // What is listed changed: the lists are made again.
                 if lists {

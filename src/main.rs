@@ -8,6 +8,7 @@ mod hls;
 mod images;
 mod player;
 mod route;
+mod timeline;
 mod titles;
 mod view;
 

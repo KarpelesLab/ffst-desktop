@@ -171,6 +171,12 @@ pub struct MediaPage {
     /// Counts the choices, so a track that arrives after another was
     /// chosen isn't shown.
     subtitle_choices: u64,
+    /// The parts the media's publisher marked along it, known once it
+    /// plays.
+    pub chapters: Vec<api::manage::Chapter>,
+    /// The chapters this video was already taken past without asking: one
+    /// gone back to plays.
+    skipped: Vec<usize>,
     /// The playback's details show over the picture.
     pub stats: bool,
     /// Its video isn't ready yet: the wait for it.
@@ -196,6 +202,8 @@ impl MediaPage {
             fonts: Vec::new(),
             subtitle: Select::new(Some(0)),
             subtitle_choices: 0,
+            chapters: Vec::new(),
+            skipped: Vec::new(),
             stats: false,
             preparing: Default::default(),
             queue: None,
@@ -338,6 +346,11 @@ pub struct State {
     pub muted: bool,
     /// The viewer turned subtitles off: videos start without them.
     pub subtitles_off: bool,
+    /// How the signed-in user wants videos played (their profile's
+    /// settings), with the session they were read in: `None` until a video
+    /// or the preferences page asked for them. See
+    /// [`settings`](Self::settings).
+    settings: Option<(Api, api::Settings)>,
     /// The playlists' dialogs.
     pub playlist_ui: PlaylistUi,
     /// The connection's speed as the last video measured it, in bits a
@@ -376,6 +389,7 @@ impl State {
             volume: 1.0,
             muted: false,
             subtitles_off: false,
+            settings: None,
             playlist_ui: PlaylistUi::new(),
             speed: Arc::new(AtomicU64::new(0)),
             stage_pixels: Arc::new(AtomicU32::new(540)),
