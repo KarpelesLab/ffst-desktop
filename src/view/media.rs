@@ -44,6 +44,11 @@ pub fn view(state: &State, cx: &mut Cx<State>, page_id: u64, page: &MediaPage) -
         about(cx, media),
         people(state, cx, page_id, media),
     ];
+    // Right under the video: the playlist it plays in.
+    parts.splice(
+        1..1,
+        super::playlists::on_media(state, cx, page_id, page, media),
+    );
     if !media.description.trim().is_empty() {
         parts.push(panel(cx).children(vec![paragraph(cx, media.description.trim()).selectable()]));
     }

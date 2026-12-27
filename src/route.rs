@@ -10,9 +10,11 @@ pub enum Route {
     Channel(String),
     /// `ff.st/@channel/media`
     Media(String, String),
-    /// `ff.st/@channel/~playlist`, whichever of its videos the address
-    /// goes on to name.
+    /// `ff.st/@channel/~playlist`
     Playlist(String, String),
+    /// `ff.st/@channel/~playlist/position`: a video played in a playlist,
+    /// named by its place there (from 1) or by its key.
+    PlaylistItem(String, String, String),
 }
 
 /// The page for `address`: a link to the site (`https://ff.st/@a/b`,
@@ -46,7 +48,12 @@ pub fn route(address: &str) -> Option<Route> {
         None => Route::Channel(channel.into()),
         Some(part) if part.starts_with('~') => match &part[1..] {
             "" => return None,
-            playlist => Route::Playlist(channel.into(), playlist.into()),
+            playlist => match parts.next() {
+                None => Route::Playlist(channel.into(), playlist.into()),
+                Some(position) => {
+                    Route::PlaylistItem(channel.into(), playlist.into(), position.into())
+                }
+            },
         },
         Some(media) => Route::Media(channel.into(), media.into()),
     })
@@ -71,8 +78,13 @@ mod tests {
 
         let playlist = Some(Route::Playlist("fyx".into(), "ECzpiB".into()));
         assert_eq!(route("https://ff.st/@fyx/~ECzpiB"), playlist);
-        assert_eq!(route("https://ff.st/@fyx/~ECzpiB/3"), playlist);
-        assert_eq!(route("@fyx/~ECzpiB"), playlist);
+        assert_eq!(route("@fyx/~ECzpiB/"), playlist);
+
+        let third = Route::PlaylistItem("fyx".into(), "ECzpiB".into(), "3".into());
+        assert_eq!(route("https://ff.st/@fyx/~ECzpiB/3"), Some(third.clone()));
+        assert_eq!(route("ff.st/l/ja-JP/@fyx/~ECzpiB/3?t=10#x"), Some(third));
+        let by_key = Route::PlaylistItem("fyx".into(), "ECzpiB".into(), "Kh8Rk6".into());
+        assert_eq!(route("@fyx/~ECzpiB/Kh8Rk6"), Some(by_key));
 
         assert_eq!(route("https://ff.st"), Some(Route::Home));
         assert_eq!(route("https://ff.st/?x=1"), Some(Route::Home));

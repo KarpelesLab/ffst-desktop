@@ -19,6 +19,9 @@ pub use preferences::{
 pub mod manage;
 mod upload;
 pub use upload::{FromUrl, Job, Uploaded};
+pub mod playlists;
+
+pub use playlists::{ExternalLink, PROVIDERS, PlaylistItem, Visibility, detect_link};
 
 /// The API and the site live on the same host.
 pub const HOST: &str = "ff.st";
@@ -269,6 +272,12 @@ pub struct Playlist {
     pub name: String,
     pub items: u64,
     pub cover: Option<String>,
+    /// Who it is listed for, where the platform said.
+    pub visibility: Option<Visibility>,
+    /// `Name_Text__`: its name, in every language it has one in.
+    pub name_text: String,
+    /// What it is about, on other sites.
+    pub links: Vec<ExternalLink>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -395,28 +404,6 @@ impl Api {
             json!({ "image_variation": [COVER] }),
         )?;
         Ok(playlist(r.data.as_ref().unwrap_or(&Value::Null)))
-    }
-
-    /// A page of what a playlist holds, in its order.
-    pub fn playlist_items(
-        &self,
-        channel_id: &str,
-        playlist_id: &str,
-        page: u32,
-    ) -> Result<Page<Media>> {
-        let r = self.get(
-            &format!("Channel/{channel_id}/Playlist/{playlist_id}/Item"),
-            json!({
-                "_expand": "/Channel_Media,/Channel_Media/Channel",
-                "image_variation": THUMBNAIL,
-                "results_per_page": PAGE_SIZE,
-                "page_no": page,
-            }),
-        )?;
-        let items = r.data.as_ref().and_then(Value::as_array);
-        Ok(page_of(&r, items.map(Vec::as_slice), |item| {
-            media(&item["Channel_Media"])
-        }))
     }
 
     /// One media with its channel, by the channel's key or id and its key.
@@ -678,6 +665,9 @@ fn playlist(v: &Value) -> Playlist {
         name: text(v, "Name"),
         items: count(&v["Items"]),
         cover: optional(image, "thumb").or_else(|| optional(image, "Url")),
+        visibility: Visibility::read(&v["Visibility"]),
+        name_text: text(v, "Name_Text__"),
+        links: playlists::links(&v["External"]),
     }
 }
 
@@ -797,32 +787,6 @@ mod tests {
 #[cfg(test)]
 mod live {
     use super::*;
-
-    /// A playlist is found, and its videos listed, by the keys its address
-    /// holds. `FFST_PLAYLIST=@channel/~playlist` names the one to ask for.
-    #[test]
-    #[ignore = "talks to ff.st"]
-    fn live_a_playlist_answers_to_its_address() {
-        let Ok(address) = std::env::var("FFST_PLAYLIST") else {
-            return;
-        };
-        let Some(crate::route::Route::Playlist(channel, key)) = crate::route::route(&address)
-        else {
-            panic!("not a playlist's address: {address}");
-        };
-        let api = Api::anonymous();
-        let playlist = api.playlist(&channel, &key).expect("the playlist");
-        assert_eq!(playlist.key, key);
-        assert!(!playlist.name.is_empty() && playlist.items > 0);
-        let page = api.playlist_items(&channel, &key, 1).expect("its videos");
-        assert_eq!(page.total, playlist.items);
-        assert!(
-            page.items
-                .iter()
-                .all(|m| !m.key.is_empty() && !m.name.is_empty())
-        );
-        println!("{} · {} videos", playlist.name, playlist.items);
-    }
 
     #[test]
     #[ignore = "talks to ff.st"]

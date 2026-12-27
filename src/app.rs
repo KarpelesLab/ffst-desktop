@@ -28,6 +28,9 @@ pub use preferences::{PreferencesPage, Setting};
 pub mod manage;
 pub(crate) mod upload;
 pub use upload::{FileState, Item, Uploads, UrlStage};
+mod playlists;
+
+pub use playlists::{PlaylistDialog, PlaylistUi, Queue};
 
 /// The search field's key, to give it the keyboard by.
 pub const SEARCH_FIELD: &str = "search";
@@ -171,6 +174,8 @@ pub struct MediaPage {
     pub stats: bool,
     /// Its video isn't ready yet: the wait for it.
     preparing: manage::Preparing,
+    /// The playlist it plays through, when it was opened in one.
+    pub queue: Option<Queue>,
 }
 
 impl MediaPage {
@@ -192,6 +197,7 @@ impl MediaPage {
             subtitle_choices: 0,
             stats: false,
             preparing: Default::default(),
+            queue: None,
         }
     }
 
@@ -267,7 +273,14 @@ pub struct PlaylistPage {
     pub playlist: Playlist,
     pub described: bool,
     pub channel_name: String,
-    pub videos: Videos,
+    /// All it holds, in its order.
+    pub items: Loadable<Vec<api::PlaylistItem>>,
+    pub list: ListState,
+    /// The menu its owner says who sees it with.
+    pub visibility: Select,
+    /// Counts the times it was read, so the answer to an earlier one is
+    /// dropped.
+    loads: u64,
 }
 
 #[derive(Debug)]
@@ -306,7 +319,6 @@ impl Page {
         match &mut self.kind {
             PageKind::Feed(p) => Some(&mut p.videos),
             PageKind::Channel(p) => Some(&mut p.videos),
-            PageKind::Playlist(p) => Some(&mut p.videos),
             _ => None,
         }
     }
@@ -365,6 +377,8 @@ pub struct State {
     pub muted: bool,
     /// The viewer turned subtitles off: videos start without them.
     pub subtitles_off: bool,
+    /// The playlists' dialogs.
+    pub playlist_ui: PlaylistUi,
     /// The connection's speed as the last video measured it, in bits a
     /// second (0: not yet), which the next one starts from.
     speed: Arc<AtomicU64>,
@@ -401,6 +415,7 @@ impl State {
             volume: 1.0,
             muted: false,
             subtitles_off: false,
+            playlist_ui: PlaylistUi::new(),
             speed: Arc::new(AtomicU64::new(0)),
             stage_pixels: Arc::new(AtomicU32::new(540)),
             fullscreen: false,
@@ -610,6 +625,9 @@ impl State {
             Some(Route::Home) => self.home(),
             Some(Route::Channel(channel)) => self.open_channel(channel),
             Some(Route::Playlist(channel, key)) => self.open_playlist_at(channel, key),
+            Some(Route::PlaylistItem(channel, key, position)) => {
+                self.open_playlist_item_at(channel, key, position)
+            }
             Some(Route::Media(channel, key)) => self.open_media_at(channel, key),
             None => return false,
         }
@@ -637,65 +655,6 @@ impl State {
         }
     }
 
-    pub fn open_playlist(&mut self, playlist: Playlist, channel_name: String) {
-        let id = self.push(PageKind::Playlist(PlaylistPage {
-            playlist,
-            described: true,
-            channel_name,
-            videos: Videos::new(),
-        }));
-        self.load_videos(id);
-    }
-
-    /// Open a playlist known by its address only. The platform takes the
-    /// keys where it takes ids, so its videos load at once, and what it is
-    /// called arrives beside them.
-    pub fn open_playlist_at(&mut self, channel: String, key: String) {
-        let id = self.push(PageKind::Playlist(PlaylistPage {
-            playlist: Playlist {
-                id: key.clone(),
-                channel_id: channel.clone(),
-                key: key.clone(),
-                ..Playlist::default()
-            },
-            described: false,
-            channel_name: channel.clone(),
-            videos: Videos::new(),
-        }));
-        self.load_videos(id);
-        self.run(
-            move |api| (api.playlist(&channel, &key), api.channel(&channel)),
-            move |s, (playlist, channel)| s.playlist_described(id, playlist, channel),
-        );
-    }
-
-    /// (Failing, the page keeps the keys for names: the videos' own
-    /// request says what went wrong.)
-    pub(crate) fn playlist_described(
-        &mut self,
-        page_id: u64,
-        playlist: api::Result<Playlist>,
-        channel: api::Result<Channel>,
-    ) {
-        let Some(PageKind::Playlist(page)) = self.page_mut(page_id).map(|p| &mut p.kind) else {
-            return;
-        };
-        if let Ok(playlist) = playlist {
-            // Keep asking for its videos the way the first page was.
-            page.playlist = Playlist {
-                id: page.playlist.id.clone(),
-                channel_id: page.playlist.channel_id.clone(),
-                ..playlist
-            };
-            page.described = true;
-        }
-        if let Ok(channel) = channel
-            && !channel.name.is_empty()
-        {
-            page.channel_name = channel.name;
-        }
-    }
-
     pub fn open_following(&mut self) {
         if !self.signed_in() {
             self.ask_to_sign_in("Sign in to see the channels you follow.");
@@ -715,27 +674,20 @@ impl State {
     /// Load the next page of a page's videos, unless that's under way or
     /// there is none.
     pub fn load_videos(&mut self, page_id: u64) {
-        enum Source {
-            Feed(Feed),
-            Playlist(String, String),
-        }
         let Some(page) = self.page_mut(page_id) else {
             return;
         };
-        let source = match &page.kind {
-            PageKind::Feed(p) => Source::Feed(p.feed.clone()),
+        let feed = match &page.kind {
+            PageKind::Feed(p) => p.feed.clone(),
             PageKind::Channel(p) => match p.channel.ready() {
-                Some(channel) => Source::Feed(Feed {
+                Some(channel) => Feed {
                     sort: p.sort,
                     search: String::new(),
                     channel: Some(channel.id.clone()),
-                }),
+                },
                 // Its videos are asked for by its id, once it's known.
                 None => return,
             },
-            PageKind::Playlist(p) => {
-                Source::Playlist(p.playlist.channel_id.clone(), p.playlist.id.clone())
-            }
             _ => return,
         };
         let Some(videos) = page.videos_mut() else {
@@ -749,12 +701,7 @@ impl State {
         let (next, epoch) = (videos.page + 1, videos.epoch);
         let profile = self.profile.clone();
         self.run(
-            move |api| match source {
-                Source::Feed(feed) => api.feed(&feed, next, profile.as_deref()),
-                Source::Playlist(channel, playlist) => {
-                    api.playlist_items(&channel, &playlist, next)
-                }
-            },
+            move |api| api.feed(&feed, next, profile.as_deref()),
             move |s, result| s.videos_loaded(page_id, epoch, result),
         );
     }
@@ -782,7 +729,6 @@ impl State {
                     page.pages.max(videos.page)
                 };
                 videos.total = page.total;
-                // A media deleted from under a playlist comes back empty.
                 videos
                     .items
                     .extend(page.items.into_iter().filter(|m| !m.key.is_empty()));
@@ -812,11 +758,16 @@ impl State {
 
     /// Try again what failed to load on a page.
     pub fn retry(&mut self, page_id: u64) {
+        // A video in a playlist that the playlist didn't name yet.
+        if self.retry_queue(page_id) {
+            return;
+        }
         let Some(page) = self.page_mut(page_id) else {
             return;
         };
         match &mut page.kind {
-            PageKind::Feed(_) | PageKind::Playlist(_) => self.load_videos(page_id),
+            PageKind::Feed(_) => self.load_videos(page_id),
+            PageKind::Playlist(_) => self.load_playlist(page_id),
             PageKind::Channel(p) => {
                 if p.channel.ready().is_some() {
                     self.load_videos(page_id);
@@ -866,15 +817,18 @@ impl State {
     /// Fetch again what the page showing shows.
     pub fn reload(&mut self) {
         let id = self.top().id;
+        if self.retry_queue(id) {
+            return;
+        }
         let Some(page) = self.page_mut(id) else {
             return;
         };
         match &mut page.kind {
-            PageKind::Feed(FeedPage { videos, .. })
-            | PageKind::Playlist(PlaylistPage { videos, .. }) => {
+            PageKind::Feed(FeedPage { videos, .. }) => {
                 videos.start_over();
                 self.load_videos(id);
             }
+            PageKind::Playlist(_) => self.load_playlist(id),
             PageKind::Channel(p) => {
                 p.videos.start_over();
                 p.playlists = None;
@@ -924,8 +878,13 @@ impl State {
         }
         p.playlists = Some(Loadable::Loading);
         let channel_id = channel.id.clone();
+        // Its owner sees them all, the others the public ones.
+        let all = self.owns(&channel_id);
         self.run(
-            move |api| api.playlists(&channel_id),
+            move |api| match all {
+                true => api.all_playlists(&channel_id),
+                false => api.playlists(&channel_id),
+            },
             move |s, result| {
                 if let Some(PageKind::Channel(p)) = s.page_mut(page_id).map(|p| &mut p.kind) {
                     p.playlists = Some(result.into());
@@ -1013,6 +972,7 @@ impl State {
             if s.api.same_session(&api) {
                 s.mine = result.into();
                 s.owners_known();
+                s.mine_changed();
             }
         });
     }
@@ -1266,7 +1226,9 @@ impl State {
                     muted,
                     languages: api::sound_languages(&languages),
                     speed,
-                    notify: Box::new(move || handle.update(|_| {})),
+                    notify: Box::new(move || {
+                        handle.update(move |s: &mut State| s.playback_changed(page_id))
+                    }),
                     report: Box::new(report),
                 };
                 let player =
@@ -1960,14 +1922,15 @@ mod tests {
                 key: "U2Mcee".into(),
                 name: "A Series".into(),
                 items: 24,
-                cover: None,
+                ..Playlist::default()
             }),
             Err(api::Error::new("No network")),
         );
         match &s.top().kind {
             PageKind::Playlist(p) => {
                 assert_eq!(p.playlist.items, 24);
-                assert_eq!(p.playlist.id, "U2Mcee");
+                // Its changes are asked for by its id.
+                assert_eq!(p.playlist.id, "chpls-1");
                 assert_eq!(p.channel_name, "DotKino");
             }
             other => panic!("not the playlist: {other:?}"),

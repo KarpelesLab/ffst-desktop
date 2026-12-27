@@ -5,6 +5,7 @@ mod channel;
 mod manage;
 mod media;
 mod my_channels;
+mod playlists;
 mod preferences;
 mod stage;
 #[cfg(test)]
@@ -37,7 +38,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> Element {
     let body = match &page.kind {
         PageKind::Feed(p) => videos::feed(state, cx, page.id, p),
         PageKind::Channel(p) => channel::view(state, cx, page.id, p),
-        PageKind::Playlist(p) => channel::playlist(state, cx, page.id, p),
+        PageKind::Playlist(p) => playlists::page(state, cx, page.id, p),
         PageKind::Following(p) => channel::following(state, cx, page.id, p),
         PageKind::Mine(p) => my_channels::view(state, cx, page.id, p),
         PageKind::Media(p) => media::view(state, cx, page.id, p),
@@ -46,6 +47,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> Element {
         PageKind::Upload => upload::view(state, cx, page.id),
     };
     toasts(cx, &state.toasts, |s| &mut s.toasts);
+    playlists::dialogs(state, cx);
     if let Account::SigningIn(sign_in) = &state.account {
         sign_in_dialog(cx, sign_in);
     }
