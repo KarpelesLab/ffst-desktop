@@ -7,7 +7,9 @@ use stipple::prelude::*;
 
 use super::{PAD, caption, centered, failure, link, loading};
 use crate::api::{Channel, Media, PROVIDERS, Playlist, PlaylistItem, Visibility};
-use crate::app::{Loadable, MediaPage, PlaylistDialog, PlaylistPage, PlaylistUi, Queue, State};
+use crate::app::{
+    Loadable, MediaPage, PageKind, PlaylistDialog, PlaylistPage, PlaylistUi, Queue, State,
+};
 use crate::format;
 
 /// A row of a playlist's page.
@@ -16,8 +18,20 @@ const ROW: f64 = 76.0;
 const GUTTER: f64 = 14.0;
 /// What an item dragged to another place carries: this, then its id.
 const DRAGGED: &str = "playlist-item:";
+/// A row of a channel's list of playlists.
+const PLAYLIST_ROW: f64 = 88.0;
 /// How many videos of the playlist show under the one playing.
 const QUEUE_ROWS: usize = 5;
+/// The playlist beside a video: how wide it is, what is kept between the
+/// two, a row of it, and the least the video is left with for the
+/// playlist to stand beside it and not under.
+const SIDE: f64 = 340.0;
+const SIDE_GAP: f64 = 16.0;
+const SIDE_ROW: f64 = 56.0;
+/// (Its top, over its list: the list is told its height, to open on the
+/// video playing from the first frame on.)
+const SIDE_HEAD: f64 = 88.0;
+const LEAST_VIDEO: f64 = 520.0;
 /// How many of the titles a bulk rename changes are shown before it does.
 const PREVIEW_ROWS: usize = 60;
 
@@ -36,6 +50,12 @@ fn action(
     } else {
         button.disabled(true).opacity(0.45)
     }
+}
+
+/// A line saying what is wrong with what a dialog holds.
+fn problem(cx: &Cx<State>, text: impl Into<String>) -> Element {
+    let theme = cx.theme();
+    Element::text(text.into(), theme.typography.caption, theme.palette.danger).wrap()
 }
 
 /// A media's picture, as small as a row wants it.
@@ -66,36 +86,101 @@ fn about(playlist: &Playlist, owner: bool) -> String {
 
 // ---- A channel's playlists -------------------------------------------------
 
-/// A channel's playlists, one to a row; over them, for its owner, the way
-/// to make one.
+/// A channel's playlists, one to a row, more of them loading as the list
+/// nears its end; over them, the field that looks for some by the start of
+/// their names and, for the channel's owner, the way to make one.
 pub fn list(state: &State, cx: &mut Cx<State>, channel: &Channel, list: &[Playlist]) -> Element {
     let theme = *cx.theme();
     let owner = state.owns(&channel.id);
-    let mut parts = Vec::new();
+    // (Listed on a channel's page, which holds how far.)
+    let page_id = state.top().id;
+    let PageKind::Channel(page) = &state.top().kind else {
+        return centered(label(cx, "No playlists."));
+    };
+    let listing = &page.listing;
+
+    let search = text_field(cx, &listing.search, State::channel_playlist_search)
+        .placeholder("Search playlists by name")
+        .on_submit(cx, move |s: &mut State| s.search_channel_playlists(page_id))
+        .width(280.0)
+        .shrink(1.0);
+    let mut head = vec![search];
+    if !listing.asked.is_empty() {
+        head.push(action(
+            cx,
+            "Clear",
+            Variant::Ghost,
+            true,
+            move |s: &mut State| s.clear_playlist_search(page_id),
+        ));
+    }
+    head.push(caption(
+        cx,
+        format::plural(
+            listing.total.max(list.len() as u64),
+            "playlist",
+            "playlists",
+        ),
+    ));
+    // Another search on its way: what was found before still shows.
+    if listing.loading && listing.page == 0 {
+        head.push(spinner(cx));
+    }
+    head.push(spacer());
     if owner {
         let new = channel.clone();
-        let make =
-            button(cx, "New playlist").on_tap(cx, move |s: &mut State| s.open_new_playlist(&new));
-        parts.push(
-            row(vec![
-                caption(
-                    cx,
-                    format::plural(list.len() as u64, "playlist", "playlists"),
-                ),
-                spacer(),
-                make,
-            ])
-            .align(Align::Start, Align::Center)
-            .padding(Insets::new(0.0, PAD, theme.spacing.sm, PAD)),
+        head.push(
+            button(cx, "New playlist").on_tap(cx, move |s: &mut State| s.open_new_playlist(&new)),
         );
     }
+    let head = row(head)
+        .gap(theme.spacing.md)
+        .align(Align::Start, Align::Center)
+        .padding(Insets::new(0.0, PAD, theme.spacing.sm, PAD));
+
     if list.is_empty() {
-        parts.push(centered(label(cx, "No playlists.")));
-        return column(parts).grow(1.0);
+        let none = match (&listing.error, listing.asked.is_empty()) {
+            (Some(error), _) => error.clone(),
+            (None, true) => "No playlists.".to_owned(),
+            (None, false) => format!("No playlist's name starts with “{}”.", listing.asked),
+        };
+        return column(vec![head, centered(label(cx, none))]).grow(1.0);
     }
-    let rows = list
-        .iter()
-        .map(|playlist| {
+    // A last row for what is happening at the end: loading, or a failure.
+    let footer = listing.error.is_some() || (listing.loading && listing.page > 0);
+    let spec = VirtualList::fixed(list.len() + usize::from(footer), PLAYLIST_ROW)
+        .plain(true)
+        .scroll_key(("playlists", page_id))
+        .on_end_reached(2.0 * PLAYLIST_ROW, move |s: &mut State| {
+            s.more_channel_playlists(page_id)
+        });
+    let width = cx.window_size().width - GUTTER;
+    let rows = virtual_list(
+        cx,
+        &listing.list,
+        State::channel_playlist_list,
+        spec,
+        |cx, info| {
+            let Some(playlist) = list.get(info.index) else {
+                let end = match &listing.error {
+                    Some(error) => row(vec![
+                        label(cx, error.as_str()),
+                        action(
+                            cx,
+                            "Try again",
+                            Variant::Secondary,
+                            true,
+                            move |s: &mut State| s.more_channel_playlists(page_id),
+                        ),
+                    ])
+                    .gap(theme.spacing.md),
+                    None => row(vec![spinner(cx)]),
+                };
+                return end
+                    .align(Align::Center, Align::Center)
+                    .height(PLAYLIST_ROW)
+                    .width(width);
+            };
             let cover = match playlist
                 .cover
                 .as_deref()
@@ -108,21 +193,25 @@ pub fn list(state: &State, cx: &mut Cx<State>, channel: &Channel, list: &[Playli
             let item = row(vec![
                 cover.width(48.0).height(72.0).radius(6.0).clip(),
                 column(vec![
-                    label(cx, playlist.name.clone()).bold(),
+                    label(cx, playlist.name.clone())
+                        .bold()
+                        .ellipsis(Ellipsis::End),
                     caption(cx, about(playlist, owner)),
                 ])
-                .gap(4.0),
+                .gap(4.0)
+                .shrink(1.0),
             ])
             .gap(theme.spacing.md)
             .align(Align::Start, Align::Center)
-            .padding(Insets::symmetric(0.0, theme.spacing.sm));
+            .height(PLAYLIST_ROW)
+            .width(width)
+            .padding(Insets::symmetric(PAD, 0.0));
             link(item, playlist.name.clone()).on_tap(cx, move |s: &mut State| {
                 s.open_playlist(open.clone(), name.clone())
             })
-        })
-        .collect();
-    parts.push(scroll(cx).children(vec![column(rows).padding(Insets::symmetric(PAD, 0.0))]));
-    column(parts).grow(1.0)
+        },
+    );
+    column(vec![head, rows]).grow(1.0)
 }
 
 // ---- A playlist's page -----------------------------------------------------
@@ -155,6 +244,16 @@ pub fn page(state: &State, cx: &mut Cx<State>, page_id: u64, page: &PlaylistPage
         items.iter().any(PlaylistItem::playable),
         move |s: &mut State| s.play_playlist(page_id),
     )];
+    // Anyone's, to find it again: the site's watchlist.
+    if page.described {
+        let (text, variant) = match page.playlist.followed {
+            true => ("Remove from watchlist", Variant::Secondary),
+            false => ("Add to watchlist", Variant::Secondary),
+        };
+        tools.push(action(cx, text, variant, true, move |s: &mut State| {
+            s.toggle_playlist_follow(page_id)
+        }));
+    }
     // What it is about, elsewhere.
     for link in &page.playlist.links {
         let url = link.url.clone();
@@ -189,6 +288,7 @@ pub fn page(state: &State, cx: &mut Cx<State>, page_id: u64, page: &PlaylistPage
         head.push(
             row(vec![
                 tool(cx, "Add videos", State::open_add_videos),
+                tool(cx, "Upload to this playlist", State::upload_to_playlist),
                 tool(cx, "Rename", State::open_rename_playlist),
                 tool(cx, "Bulk rename videos", State::open_bulk_rename),
                 tool(cx, "External links", State::open_playlist_links),
@@ -270,24 +370,35 @@ fn item_row(
             Some(DropData::Internal(format!("{DRAGGED}{id}")))
         });
         let name = item.name();
-        let mut tool = |text: &str, says: String, enabled: bool, by: i64| {
+        let mut tool = |text: &str, says: String, enabled: bool, act: fn(&mut State, u64, &str)| {
             let id = item.id.clone();
-            action(
-                cx,
-                text,
-                Variant::Ghost,
-                enabled,
-                move |s: &mut State| match by {
-                    0 => s.ask_remove_playlist_item(page_id, &id),
-                    by => s.nudge_playlist_item(page_id, &id, by),
-                },
-            )
+            action(cx, text, Variant::Ghost, enabled, move |s: &mut State| {
+                act(s, page_id, &id)
+            })
             .a11y_label(says)
         };
         parts = vec![
-            tool("Up", format!("Move up {name}"), at > 0, -1),
-            tool("Down", format!("Move down {name}"), at + 1 < items.len(), 1),
-            tool("Remove", format!("Remove {name}"), true, 0),
+            tool("Up", format!("Move up {name}"), at > 0, |s, page, id| {
+                s.nudge_playlist_item(page, id, -1)
+            }),
+            tool(
+                "Down",
+                format!("Move down {name}"),
+                at + 1 < items.len(),
+                |s, page, id| s.nudge_playlist_item(page, id, 1),
+            ),
+            tool(
+                "Move to…",
+                format!("Choose a place for {name}"),
+                items.len() > 1,
+                State::ask_move_playlist_item,
+            ),
+            tool(
+                "Remove",
+                format!("Remove {name}"),
+                true,
+                State::ask_remove_playlist_item,
+            ),
         ];
     }
     parts.insert(0, what);
@@ -318,8 +429,44 @@ fn item_row(
 
 // ---- Beside a video --------------------------------------------------------
 
-/// What a media page shows of playlists: the one it plays through, and for
-/// the media's owner the way to add it to one.
+/// The room a media page leaves beside its video for the playlist it
+/// plays through, in a window of this size: none where the page plays
+/// through none, or where the window is too narrow, and the playlist goes
+/// under the video.
+pub fn aside(page: &MediaPage, window: Size) -> f64 {
+    let room = SIDE + SIDE_GAP;
+    // (What the page keeps around its column: its margins, a scroll bar.)
+    let video = window.width - 2.0 * PAD - GUTTER - room;
+    match page.queue {
+        Some(_) if video >= LEAST_VIDEO => room,
+        _ => 0.0,
+    }
+}
+
+/// A media page's column with the playlist it plays through beside it, as
+/// high as the video (`height`), where [`aside`] left it room.
+pub fn beside(
+    state: &State,
+    cx: &mut Cx<State>,
+    page_id: u64,
+    page: &MediaPage,
+    content: Element,
+    height: f64,
+) -> Element {
+    match &page.queue {
+        Some(queue) if aside(page, cx.window_size()) > 0.0 => {
+            let side = queue_side(state, cx, page_id, queue, height);
+            row(vec![content, side])
+                .gap(SIDE_GAP)
+                .align(Align::Start, Align::Start)
+        }
+        _ => content,
+    }
+}
+
+/// What a media page shows of playlists under its video: the one it plays
+/// through, where there was no room for it beside the video, and for the
+/// media's owner the way to add it to one.
 pub fn on_media(
     state: &State,
     cx: &mut Cx<State>,
@@ -328,7 +475,9 @@ pub fn on_media(
     media: &Media,
 ) -> Vec<Element> {
     let mut parts = Vec::new();
-    if let Some(queue) = &page.queue {
+    if let Some(queue) = &page.queue
+        && aside(page, cx.window_size()) == 0.0
+    {
         parts.push(queue_panel(cx, page_id, queue));
     }
     if state.owns(&media.channel_id) {
@@ -342,10 +491,10 @@ pub fn on_media(
     parts
 }
 
-/// The playlist a video plays in: where it stands, the ways to the one
-/// before and the next, and the videos from the one playing on.
-fn queue_panel(cx: &mut Cx<State>, page_id: u64, queue: &Queue) -> Element {
-    let theme = *cx.theme();
+/// The top of the playlist a video plays in: its name (a tap opens its
+/// page), where the video stands in it, and the ways to the one before
+/// and the next.
+fn queue_head(cx: &mut Cx<State>, page_id: u64, queue: &Queue) -> (Element, Element, Vec<Element>) {
     let items = queue.items();
     let at = queue.at.unwrap_or(0).min(items.len().saturating_sub(1));
     let name = match queue.playlist.name.is_empty() {
@@ -360,7 +509,7 @@ fn queue_panel(cx: &mut Cx<State>, page_id: u64, queue: &Queue) -> Element {
     .shrink(1.0);
     let place = items.get(at).map_or(0, |item| item.index);
     let total = queue.playlist.items.max(items.len() as u64);
-    let step = |cx: &mut Cx<State>, text: &str, forward: bool| {
+    let mut step = |text: &str, forward: bool| {
         action(
             cx,
             text,
@@ -369,15 +518,23 @@ fn queue_panel(cx: &mut Cx<State>, page_id: u64, queue: &Queue) -> Element {
             move |s: &mut State| s.queue_step(page_id, forward),
         )
     };
-    let head = row(vec![
-        title,
-        caption(cx, format!("{place} of {total}")),
-        spacer(),
-        step(cx, "Previous", false),
-        step(cx, "Next", true),
-    ])
-    .gap(theme.spacing.md)
-    .align(Align::Start, Align::Center);
+    let steps = vec![step("Previous", false), step("Next", true)];
+    (title, caption(cx, format!("{place} of {total}")), steps)
+}
+
+/// The playlist a video plays in, under the video: where it stands, the
+/// ways to the one before and the next, and the videos from the one
+/// playing on.
+fn queue_panel(cx: &mut Cx<State>, page_id: u64, queue: &Queue) -> Element {
+    let theme = *cx.theme();
+    let items = queue.items();
+    let at = queue.at.unwrap_or(0).min(items.len().saturating_sub(1));
+    let (title, place, steps) = queue_head(cx, page_id, queue);
+    let mut head = vec![title, place, spacer()];
+    head.extend(steps);
+    let head = row(head)
+        .gap(theme.spacing.md)
+        .align(Align::Start, Align::Center);
 
     // The one playing stays in view: the list starts just before it.
     let first = at.saturating_sub(1);
@@ -405,20 +562,106 @@ fn queue_panel(cx: &mut Cx<State>, page_id: u64, queue: &Queue) -> Element {
         .align(Align::Start, Align::Center)
         .padding(Insets::symmetric(theme.spacing.sm, 6.0))
         .radius(6.0);
-        rows.push(if i == at {
-            // (Lighter than the panel it is on.)
-            line.fill(Color::rgba(255, 255, 255, 22))
-        } else if item.playable() {
-            link(line, format!("{}. {}", item.index, item.name()))
-                .on_tap(cx, move |s: &mut State| s.show_queue_item(page_id, i))
-        } else {
-            line.opacity(0.5)
-        });
+        rows.push(queue_row(cx, page_id, line, item, i, at));
     }
     if last < items.len() {
         rows.push(caption(cx, format!("and {} more", items.len() - last)));
     }
     panel(cx).children(vec![column(rows).gap(2.0)])
+}
+
+/// A line of the playlist a video plays in: lit for the one playing, a
+/// way to another, or dimmed where the video is gone.
+fn queue_row(
+    cx: &mut Cx<State>,
+    page_id: u64,
+    line: Element,
+    item: &PlaylistItem,
+    i: usize,
+    at: usize,
+) -> Element {
+    if i == at {
+        // (Lighter than the panel it is on.)
+        line.fill(Color::rgba(255, 255, 255, 22))
+            .role(Role::Group)
+            .a11y_label(format!("Now playing: {}. {}", item.index, item.name()))
+    } else if item.playable() {
+        link(line, format!("{}. {}", item.index, item.name()))
+            .on_tap(cx, move |s: &mut State| s.show_queue_item(page_id, i))
+    } else {
+        line.opacity(0.5)
+    }
+}
+
+/// The playlist a video plays in, beside the video and as high: all of
+/// its videos in a list of its own, which opens on the one playing.
+fn queue_side(
+    state: &State,
+    cx: &mut Cx<State>,
+    page_id: u64,
+    queue: &Queue,
+    height: f64,
+) -> Element {
+    let theme = *cx.theme();
+    let items = queue.items();
+    let at = queue.at.unwrap_or(0).min(items.len().saturating_sub(1));
+    let (title, place, steps) = queue_head(cx, page_id, queue);
+    let mut steps = steps;
+    steps.insert(0, place);
+    steps.insert(1, spacer());
+    let head = column(vec![
+        title,
+        row(steps)
+            .gap(theme.spacing.sm)
+            .align(Align::Start, Align::Center),
+    ])
+    .gap(theme.spacing.sm)
+    .height(SIDE_HEAD)
+    .padding(Insets::uniform(theme.spacing.md));
+
+    let width = SIDE - 2.0;
+    let spec = VirtualList::fixed(items.len(), SIDE_ROW)
+        .height((height - SIDE_HEAD - 3.0).max(SIDE_ROW))
+        .plain(true)
+        .scroll_key(("queue", queue.playlist.id.as_str()));
+    let list = virtual_list(cx, &queue.list, State::queue_list, spec, |cx, info| {
+        let i = info.index;
+        let item = &items[i];
+        let name = match i == at {
+            true => label(cx, item.name()).bold(),
+            false => label(cx, item.name()),
+        };
+        let line = row(vec![
+            caption(cx, item.index.to_string()).width(22.0),
+            thumbnail(state, cx, &item.media, 64.0),
+            column(vec![
+                name.ellipsis(Ellipsis::End),
+                caption(
+                    cx,
+                    match i == at {
+                        true => "Now playing".to_owned(),
+                        false => format::duration(item.media.duration),
+                    },
+                ),
+            ])
+            .gap(2.0)
+            .grow(1.0)
+            .shrink(1.0),
+        ])
+        .gap(theme.spacing.sm)
+        .align(Align::Start, Align::Center)
+        .height(SIDE_ROW)
+        .width(width - GUTTER)
+        .padding(Insets::symmetric(theme.spacing.sm, 0.0));
+        queue_row(cx, page_id, line, item, i, at)
+    });
+    column(vec![head, divider(cx), list])
+        .width(SIDE)
+        .height(height)
+        .fill(theme.palette.surface)
+        .border(theme.palette.border, 1.0)
+        .radius(12.0)
+        .clip()
 }
 
 // ---- The dialogs -----------------------------------------------------------
@@ -439,6 +682,15 @@ pub fn dialogs(state: &State, cx: &mut Cx<State>) {
             }
         }
         PlaylistDialog::Remove { name, .. } => remove_dialog(cx, name),
+        PlaylistDialog::Move {
+            page_id,
+            item_id,
+            name,
+        } => {
+            if let Some(page) = page(page_id) {
+                move_dialog(state, cx, *page_id, page, item_id, name);
+            }
+        }
         PlaylistDialog::AddVideos { page_id } => {
             if let Some(page) = page(page_id) {
                 add_videos_dialog(state, cx, page);
@@ -499,10 +751,41 @@ fn new_dialog(cx: &mut Cx<State>, ui: &PlaylistUi, channel_name: &str) {
 }
 
 fn rename_dialog(cx: &mut Cx<State>, ui: &PlaylistUi, page_id: u64) {
-    let name = text_field(cx, &ui.name, |s: &mut State| &mut s.playlist_ui.name)
-        .placeholder("Name")
-        .on_submit(cx, move |s: &mut State| s.rename_playlist(page_id));
-    let ready = !ui.busy && !ui.name.text().trim().is_empty();
+    let theme = *cx.theme();
+    let mut body = Vec::new();
+    let mut ready = !ui.busy && !ui.name.text().trim().is_empty();
+    match &ui.names {
+        Loadable::Loading => {
+            body.push(row(vec![spinner(cx)]));
+            ready = false;
+        }
+        Loadable::Failed(error) => {
+            body.push(paragraph(cx, error.as_str()));
+            ready = false;
+        }
+        Loadable::Ready(names) => {
+            // Named in several languages, it says which one is written.
+            if names.len() > 1 {
+                let languages: Vec<&str> = names.iter().map(|(l, _)| l.as_str()).collect();
+                let language = select(cx, &languages, &ui.language, |s: &mut State| {
+                    &mut s.playlist_ui.language
+                })
+                .on_change(cx, State::playlist_language_chosen)
+                .width(130.0)
+                .a11y_label("Language");
+                body.push(
+                    row(vec![caption(cx, "Its name in"), language])
+                        .gap(theme.spacing.sm)
+                        .align(Align::Start, Align::Center),
+                );
+            }
+            body.push(
+                text_field(cx, &ui.name, |s: &mut State| &mut s.playlist_ui.name)
+                    .placeholder("Name")
+                    .on_submit(cx, move |s: &mut State| s.rename_playlist(page_id)),
+            );
+        }
+    }
     let save = match ui.busy {
         true => "Saving…",
         false => "Save",
@@ -514,9 +797,59 @@ fn rename_dialog(cx: &mut Cx<State>, ui: &PlaylistUi, page_id: u64) {
         }),
     ];
     dialog(cx, "Rename the playlist", State::close_playlist_dialog)
-        .children(vec![name])
+        .children(vec![column(body).gap(theme.spacing.md)])
         .actions(actions)
         .width(420.0)
+        .open(cx);
+}
+
+fn move_dialog(
+    state: &State,
+    cx: &mut Cx<State>,
+    page_id: u64,
+    page: &PlaylistPage,
+    item_id: &str,
+    name: &str,
+) {
+    let theme = *cx.theme();
+    let ui = &state.playlist_ui;
+    let items = page.items.ready().map_or(&[][..], Vec::as_slice);
+    let from = items
+        .iter()
+        .find(|item| item.id == item_id)
+        .map_or(0, |item| item.index);
+    let to = state.move_target(page_id);
+    let place = text_field(cx, &ui.position, |s: &mut State| {
+        &mut s.playlist_ui.position
+    })
+    .placeholder(format!("1 to {}", items.len()))
+    .on_submit(cx, State::move_to_position)
+    .a11y_label("New position");
+    let mut body = vec![
+        caption(cx, name).ellipsis(Ellipsis::End),
+        label(cx, format!("Current position: {from}")),
+        place,
+    ];
+    if to.is_none() && !ui.position.text().trim().is_empty() {
+        body.push(problem(
+            cx,
+            format!("Enter a position from 1 to {}.", items.len()),
+        ));
+    }
+    let actions = vec![
+        cancel(cx, "Cancel"),
+        action(
+            cx,
+            "Move",
+            Variant::Primary,
+            to.is_some_and(|to| to != from),
+            State::move_to_position,
+        ),
+    ];
+    dialog(cx, "Move to position", State::close_playlist_dialog)
+        .children(vec![column(body).gap(theme.spacing.sm)])
+        .actions(actions)
+        .width(380.0)
         .open(cx);
 }
 
@@ -690,11 +1023,33 @@ fn bulk_rename_dialog(state: &State, cx: &mut Cx<State>, page_id: u64, page: &Pl
         text_field(cx, &ui.find, |s: &mut State| &mut s.playlist_ui.find).placeholder("Find"),
         text_field(cx, &ui.replace, |s: &mut State| &mut s.playlist_ui.replace)
             .placeholder("Replace with"),
-        checkbox(cx, "Ignore case", ui.ignore_case, |s: &mut State| {
-            s.playlist_ui.ignore_case = !s.playlist_ui.ignore_case
-        }),
+        row(vec![
+            switch(cx, "Regular expression", ui.regex, |s: &mut State| {
+                s.playlist_ui.regex = !s.playlist_ui.regex
+            }),
+            checkbox(cx, "Ignore case", ui.ignore_case, |s: &mut State| {
+                s.playlist_ui.ignore_case = !s.playlist_ui.ignore_case
+            }),
+        ])
+        .gap(theme.spacing.lg)
+        .align(Align::Start, Align::Center),
     ];
-    if !ui.find.is_empty() {
+    if ui.regex {
+        body.push(
+            caption(
+                cx,
+                "In the replacement, $1, $2… stand for what the groups caught and $& \
+                 for all that was found. Unlike the site's: no look-ahead or look-behind, \
+                 no \\1 in what to find, and \\d, \\w and \\b know every script's digits \
+                 and letters.",
+            )
+            .wrap(),
+        );
+    }
+    let unreadable = state.bulk_rename_error();
+    if let Some(error) = &unreadable {
+        body.push(problem(cx, error.as_str()));
+    } else if !ui.find.is_empty() {
         body.push(caption(
             cx,
             format!("{} of {total} titles will change", titles.len()),

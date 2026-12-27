@@ -6,7 +6,7 @@ use stipple::prelude::*;
 use super::{
     PAD, avatar, caption, centered, failure, follow_button, link, loading, my_channels, videos,
 };
-use crate::api::InPlaylist;
+use crate::api::{BANNER_ASPECT, Channel, InPlaylist};
 use crate::app::{ChannelPage, ChannelTab, FollowingPage, Loadable, State};
 use crate::format;
 
@@ -36,18 +36,23 @@ pub fn view(state: &State, cx: &mut Cx<State>, page_id: u64, page: &ChannelPage)
                 .ellipsis(Ellipsis::End),
         );
     }
-    let head = row(vec![
-        avatar(state, cx, channel, 64.0),
-        column(names).gap(4.0).grow(1.0).shrink(1.0),
-        follow_button(cx, channel),
-    ])
-    .gap(theme.spacing.md)
-    .align(Align::Start, Align::Center)
-    .padding(Insets::new(theme.spacing.md, PAD, 0.0, PAD));
-
     // Its owner also has all of its media, and its settings. The page may
     // have been left on one of those by who isn't its owner (any more).
     let owner = state.owns(&channel.id);
+    let mut head = vec![
+        avatar(state, cx, channel, 64.0),
+        column(names).gap(4.0).grow(1.0).shrink(1.0),
+    ];
+    if owner {
+        let to = channel.clone();
+        let upload = Button::new("Upload").variant(Variant::Secondary).view(cx);
+        head.push(upload.on_tap(cx, move |s: &mut State| s.open_upload_to(&to)));
+    }
+    head.push(follow_button(cx, channel));
+    let head = row(head)
+        .gap(theme.spacing.md)
+        .align(Align::Start, Align::Center)
+        .padding(Insets::new(theme.spacing.md, PAD, 0.0, PAD));
     let shown: &[(ChannelTab, &str)] = if owner {
         &[
             (ChannelTab::Videos, "Public videos"),
@@ -105,7 +110,33 @@ pub fn view(state: &State, cx: &mut Cx<State>, page_id: u64, page: &ChannelPage)
         ChannelTab::All => my_channels::all_videos(state, cx, page_id, page),
         ChannelTab::Settings => my_channels::settings(state, cx, page_id, page, channel),
     };
-    column(vec![head, bar, body]).grow(1.0)
+    let mut parts = vec![head, bar, body];
+    parts.splice(0..0, banner(state, cx, channel));
+    column(parts).grow(1.0)
+}
+
+/// The most of the window's height a banner takes.
+const BANNER_HEIGHT: f64 = 180.0;
+
+/// A channel's banner across the top of its page, for one that has one:
+/// in its own shape (three to one) where the window is narrow enough,
+/// else a strip out of its middle.
+fn banner(state: &State, cx: &Cx<State>, channel: &Channel) -> Option<Element> {
+    let url = channel.banner.as_deref()?;
+    let width = cx.window_size().width;
+    let height = (width * BANNER_ASPECT).round().min(BANNER_HEIGHT);
+    let strip = match state.images.get(url) {
+        Some(picture) => image(&picture).fit(ImageFit::Cover),
+        // The room is kept while it arrives, so the page doesn't jump.
+        None => Element::boxed(BoxStyle::filled(cx.theme().palette.surface)),
+    };
+    Some(
+        strip
+            .width(width)
+            .height(height)
+            .clip()
+            .a11y_label("The channel's banner"),
+    )
 }
 
 pub fn following(state: &State, cx: &mut Cx<State>, page_id: u64, page: &FollowingPage) -> Element {

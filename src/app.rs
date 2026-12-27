@@ -33,7 +33,7 @@ mod playback;
 pub(crate) use playback::Opened;
 mod playlists;
 
-pub use playlists::{PlaylistDialog, PlaylistUi, Queue};
+pub use playlists::{ChannelPlaylists, PlaylistDialog, PlaylistUi, Queue};
 
 /// The search field's key, to give it the keyboard by.
 pub const SEARCH_FIELD: &str = "search";
@@ -143,6 +143,8 @@ pub struct ChannelPage {
     pub videos: Videos,
     /// Loaded the first time the tab is shown.
     pub playlists: Option<Loadable<Vec<Playlist>>>,
+    /// How far they are listed, and what was looked for among them.
+    pub listing: ChannelPlaylists,
     /// What the page holds for the channel's owner.
     pub owner: Owner,
 }
@@ -368,6 +370,9 @@ pub struct State {
     /// The signed-in user's own channels (none while that isn't known).
     /// See [`owns`](Self::owns).
     pub mine: Loadable<Vec<Channel>>,
+    /// The channels (by id and by key) the platform said the user may
+    /// change, as their pages were read: theirs too, listed or not.
+    managed: std::collections::HashSet<String>,
     /// The videos being added to them: files on their way, an address
     /// being fetched.
     pub uploads: Uploads,
@@ -426,6 +431,7 @@ impl State {
             images,
             account: Account::SignedOut,
             mine: Loadable::Ready(Vec::new()),
+            managed: Default::default(),
             uploads: Uploads::default(),
             profile: None,
             pages: Vec::new(),
@@ -639,6 +645,7 @@ impl State {
             sort: Sort::Latest,
             videos: Videos::new(),
             playlists: None,
+            listing: ChannelPlaylists::new(),
             owner: Owner::new(),
         }));
         self.load_channel(id);
@@ -832,6 +839,7 @@ impl State {
                 };
                 p.channel = result.into();
                 let tab = p.tab;
+                s.channel_seen(page_id);
                 s.load_videos(page_id);
                 // The tab it shows may be waiting for the channel too.
                 s.set_channel_tab(page_id, tab);
@@ -896,27 +904,11 @@ impl State {
             return;
         };
         p.tab = tab;
-        let Some(channel) = p.channel.ready() else {
-            return;
-        };
-        if tab != ChannelTab::Playlists || p.playlists.is_some() {
+        if p.channel.ready().is_none() || tab != ChannelTab::Playlists || p.playlists.is_some() {
             return;
         }
-        p.playlists = Some(Loadable::Loading);
-        let channel_id = channel.id.clone();
-        // Its owner sees them all, the others the public ones.
-        let all = self.owns(&channel_id);
-        self.run(
-            move |api| match all {
-                true => api.all_playlists(&channel_id),
-                false => api.playlists(&channel_id),
-            },
-            move |s, result| {
-                if let Some(PageKind::Channel(p)) = s.page_mut(page_id).map(|p| &mut p.kind) {
-                    p.playlists = Some(result.into());
-                }
-            },
-        );
+        // (From their first page: see `playlists.rs`.)
+        self.load_channel_playlists(page_id);
     }
 
     fn load_media(&mut self, page_id: u64) {
@@ -931,6 +923,9 @@ impl State {
     }
 
     fn media_loaded(&mut self, page_id: u64, result: api::Result<Media>) {
+        if let Ok(media) = &result {
+            self.media_seen(media);
+        }
         let Some(PageKind::Media(p)) = self.page_mut(page_id).map(|p| &mut p.kind) else {
             return;
         };
@@ -979,11 +974,14 @@ impl State {
     }
 
     /// Whether the channel with this id or key is one of the signed-in
-    /// user's own: one they can upload to and manage.
+    /// user's own: one they can upload to and manage. Either it is listed
+    /// among theirs, or the platform said so when it was read (the site
+    /// goes by the latter).
     pub fn owns(&self, channel: &str) -> bool {
         self.mine
             .ready()
             .is_some_and(|mine| mine.iter().any(|c| c.id == channel || c.key == channel))
+            || self.managed.contains(channel)
     }
 
     /// Ask again which channels are the signed-in user's.
@@ -1009,6 +1007,9 @@ impl State {
     fn reload_personal(&mut self, profile: Option<String>) {
         let lists = self.profile != profile;
         self.profile = profile;
+        // What the platform let the last one change says nothing of this
+        // one: the pages read again below say it anew.
+        self.managed.clear();
         self.load_mine();
         // Nobody's list of followed channels can stay up.
         if !self.signed_in() {

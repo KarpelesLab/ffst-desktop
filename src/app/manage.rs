@@ -4,7 +4,7 @@
 
 use stipple::prelude::*;
 
-use super::{Loadable, MediaPage, Page, PageKind, Playback, State};
+use super::{Loadable, MediaPage, PageKind, Playback, State};
 use crate::api::manage::{
     AUDIENCES, CHAPTER_TYPES, Changes, Chapter, Details, PROJECTIONS, Preview, STEREOS,
     Translations, VISIBILITIES, Variant, unnamed_chapter,
@@ -428,6 +428,25 @@ impl Media {
     pub fn preparing(&self) -> bool {
         self.status == "preparing"
     }
+
+    /// What to say of a media there is no video to play for: in a few
+    /// words, and in a sentence. `None` for one that is ready.
+    pub fn not_ready_words(&self) -> Option<(&'static str, &'static str)> {
+        if !self.not_ready() {
+            return None;
+        }
+        Some(match self.status.as_str() {
+            "preparing" => (
+                "This video is being prepared",
+                "It is being encoded. This page shows it as soon as it is ready.",
+            ),
+            "deleted" => (
+                "This video has been deleted",
+                "The video you are looking for has been deleted.",
+            ),
+            _ => ("This video is not ready yet", "Please check back later."),
+        })
+    }
 }
 
 impl State {
@@ -542,6 +561,15 @@ impl State {
         }
         let id = self.push(PageKind::Manage(ManagePage::new(media_page, media)));
         self.load_details(id);
+    }
+
+    /// Open the page that manages `media`, known from a list: over its
+    /// own page, as on the site, where its video is the one thumbnails
+    /// and chapters are made from.
+    pub fn manage_media(&mut self, media: Media) {
+        self.open_media(media);
+        let page = self.top().id;
+        self.open_manage(page);
     }
 
     /// Fetch (again) everything the manage page `page_id` has shown.
@@ -702,10 +730,28 @@ impl State {
             details.projection = changes.projection;
             details.stereo = changes.stereo;
         }
-        let source = p.source;
         self.toast("Saved.", ToastKind::Success);
-        // The page it came from shows the new title.
-        self.load_media(source);
+        // The page it came from shows the new title, and so do its cards.
+        self.media_changed(page_id);
+    }
+
+    /// The media of the manage page `page_id` changed: read it again, for
+    /// the page it was opened from and for every copy of it the lists
+    /// open hold.
+    fn media_changed(&mut self, page_id: u64) {
+        let Some(p) = self.manage_page(page_id) else {
+            return;
+        };
+        let (source, channel, media) = (p.source, p.channel_id.clone(), p.media_id.clone());
+        self.run(
+            move |api| api.media(&channel, &media),
+            move |s, result| {
+                if let Ok(fresh) = &result {
+                    s.tell_media(fresh);
+                }
+                s.media_loaded(source, result);
+            },
+        );
     }
 
     /// Delete the media (asked and confirmed), and leave its pages.
@@ -733,10 +779,53 @@ impl State {
         let (source, media_id) = (p.source, p.media_id.clone());
         // Back to where the video was opened from, which lists it no more.
         self.pages.retain(|p| p.id != page_id && p.id != source);
-        for videos in self.pages.iter_mut().filter_map(Page::videos_mut) {
-            videos.items.retain(|m| m.id != media_id);
-        }
+        self.drop_media(|media| media.id == media_id);
         self.toast("The video was deleted.", ToastKind::Success);
+    }
+
+    // ---- Deleting from the owner's list ----------------------------------
+
+    /// Ask whether to delete `media`, a row of the list of all the videos
+    /// of the channel page `page_id`; or (`None`) take the question back.
+    pub fn ask_delete_listed(&mut self, page_id: u64, media: Option<Media>) {
+        if let Some((_, p)) = self.owned(page_id)
+            && !p.owner.removing
+        {
+            p.owner.deleting = media;
+        }
+    }
+
+    /// Delete the media the channel page `page_id` asks about.
+    pub fn delete_listed(&mut self, page_id: u64) {
+        let Some((_, p)) = self.owned(page_id) else {
+            return;
+        };
+        let Some(media) = p.owner.deleting.as_ref().filter(|_| !p.owner.removing) else {
+            return;
+        };
+        let (channel, id) = (media.channel_id.clone(), media.id.clone());
+        p.owner.removing = true;
+        let media_id = id.clone();
+        self.run(
+            move |api| api.delete_media(&channel, &id),
+            move |s, result| s.listed_deleted(page_id, &media_id, result),
+        );
+    }
+
+    pub(crate) fn listed_deleted(&mut self, page_id: u64, media_id: &str, result: api::Result<()>) {
+        if let Some(PageKind::Channel(p)) = self.page_mut(page_id).map(|p| &mut p.kind) {
+            p.owner.removing = false;
+            if result.is_ok() {
+                p.owner.deleting = None;
+            }
+        }
+        match result {
+            Ok(()) => {
+                self.drop_media(|media| media.id == media_id);
+                self.toast("The video was deleted.", ToastKind::Success);
+            }
+            Err(e) => self.toast(e.message, ToastKind::Error),
+        }
     }
 
     // ---- Thumbnails ------------------------------------------------------
@@ -822,12 +911,9 @@ impl State {
     /// The thumbnails changed: list them again, and ask again which the
     /// media shows.
     fn previews_changed(&mut self, page_id: u64) {
-        let Some(source) = self.manage_page(page_id).map(|p| p.source) else {
-            return;
-        };
         self.load_previews(page_id);
         self.load_details(page_id);
-        self.load_media(source);
+        self.media_changed(page_id);
     }
 
     pub fn delete_preview(&mut self, page_id: u64, preview_id: String) {
@@ -1511,5 +1597,125 @@ mod tests {
             }),
         );
         assert!(!s.media_page(id).unwrap().preparing.waited);
+    }
+
+    // ---- From the owner's list --------------------------------------------
+
+    /// The page of `chan-1` on all of its videos, two of them listed, and
+    /// its id.
+    fn listing() -> (State, u64) {
+        let mut s = State::new(Images::new(0));
+        s.mine = Loadable::Ready(vec![Channel {
+            id: "chan-1".into(),
+            key: "mine".into(),
+            ..Channel::default()
+        }]);
+        s.manage_channel("mine");
+        let id = s.top().id;
+        if let Some(PageKind::Channel(p)) = s.page_mut(id).map(|p| &mut p.kind) {
+            p.channel = Loadable::Ready(Channel {
+                id: "chan-1".into(),
+                key: "mine".into(),
+                ..Channel::default()
+            });
+        }
+        let page = api::Page {
+            items: vec![listed("chmed-1"), listed("chmed-2")],
+            pages: 1,
+            total: 2,
+        };
+        s.all_loaded(id, 0, Ok(page));
+        (s, id)
+    }
+
+    fn listed(id: &str) -> Media {
+        Media {
+            id: id.into(),
+            channel_id: "chan-1".into(),
+            key: id.into(),
+            name: format!("Video {id}"),
+            ..Media::default()
+        }
+    }
+
+    fn owner(s: &State, id: u64) -> &crate::app::Owner {
+        match s.pages.iter().find(|p| p.id == id).map(|p| &p.kind) {
+            Some(PageKind::Channel(p)) => &p.owner,
+            _ => panic!("no such channel page"),
+        }
+    }
+
+    #[test]
+    fn a_video_is_deleted_from_the_owners_list_once_confirmed() {
+        let (mut s, id) = listing();
+        // Nothing asked, nothing deleted.
+        s.delete_listed(id);
+        assert!(!owner(&s, id).removing);
+        s.ask_delete_listed(id, Some(listed("chmed-1")));
+        s.ask_delete_listed(id, None);
+        assert!(owner(&s, id).deleting.is_none());
+
+        s.ask_delete_listed(id, Some(listed("chmed-1")));
+        s.delete_listed(id);
+        assert!(owner(&s, id).removing);
+        // While it is being deleted the question stays as it is.
+        s.ask_delete_listed(id, None);
+        assert!(owner(&s, id).deleting.is_some());
+        s.listed_deleted(id, "chmed-1", Err(api::Error::new("No.")));
+        assert!(owner(&s, id).deleting.is_some() && !owner(&s, id).removing);
+        assert_eq!(owner(&s, id).all.items.len(), 2);
+
+        // Its own page, open under another, closes with it.
+        s.open_media(listed("chmed-1"));
+        s.open_media(listed("chmed-2"));
+        s.delete_listed(id);
+        s.listed_deleted(id, "chmed-1", Ok(()));
+        assert!(owner(&s, id).deleting.is_none());
+        let left: Vec<&str> = owner(&s, id)
+            .all
+            .items
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect();
+        assert_eq!(left, ["chmed-2"]);
+        assert_eq!(owner(&s, id).all.total, 1);
+        assert_eq!(s.pages.len(), 3);
+        assert!(matches!(&s.top().kind, PageKind::Media(p) if p.key == "chmed-2"));
+
+        // Somebody else's channel page asks nothing.
+        s.mine = Loadable::Ready(Vec::new());
+        s.ask_delete_listed(id, Some(listed("chmed-2")));
+        assert!(owner(&s, id).deleting.is_none());
+    }
+
+    #[test]
+    fn a_video_of_the_list_is_managed_over_its_own_page() {
+        let (mut s, id) = listing();
+        s.manage_media(listed("chmed-2"));
+        let page = s.top().id;
+        let manage = s.manage_page(page).expect("the manage page");
+        assert_eq!(manage.media_id, "chmed-2");
+        assert!(s.manage_source(manage).is_some());
+        assert_eq!(s.pages.len(), 4);
+        // Deleted from there, the list it came from holds it no more.
+        s.manage_confirm(page, Some(Confirm::Media));
+        s.delete_media(page);
+        s.media_deleted(page, Ok(()));
+        assert_eq!(s.top().id, id);
+        assert_eq!(owner(&s, id).all.items.len(), 1);
+    }
+
+    #[test]
+    fn a_video_not_ready_is_said_so_in_the_same_words_everywhere() {
+        let of = |status: &str| Media {
+            status: status.into(),
+            ..Media::default()
+        };
+        assert_eq!(of("valid").not_ready_words(), None);
+        assert_eq!(of("").not_ready_words(), None);
+        let title = |status: &str| of(status).not_ready_words().map(|w| w.0);
+        assert_eq!(title("preparing"), Some("This video is being prepared"));
+        assert_eq!(title("deleted"), Some("This video has been deleted"));
+        assert_eq!(title("processing"), Some("This video is not ready yet"));
     }
 }

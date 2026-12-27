@@ -18,7 +18,9 @@ pub fn view(state: &State, cx: &mut Cx<State>, page_id: u64, page: &MediaPage) -
     };
     let theme = *cx.theme();
     let window = cx.window_size();
-    let width = (window.width - 2.0 * PAD - 14.0).clamp(280.0, MAX_WIDTH);
+    // (Less what the playlist it plays through takes beside it.)
+    let aside = super::playlists::aside(page, window);
+    let width = (window.width - 2.0 * PAD - 14.0 - aside).clamp(280.0, MAX_WIDTH);
 
     // The picture in its own shape, as large as fits with the title still
     // in view under it; the page's column is as wide as the picture.
@@ -56,6 +58,7 @@ pub fn view(state: &State, cx: &mut Cx<State>, page_id: u64, page: &MediaPage) -
     parts.extend(comments(cx, page_id, page, media));
 
     let content = column(parts).gap(theme.spacing.md).width(width);
+    let content = super::playlists::beside(state, cx, page_id, page, content, size.height);
     scroll(cx).children(vec![
         column(vec![content])
             .align(Align::Start, Align::Center)

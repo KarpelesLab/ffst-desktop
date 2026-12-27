@@ -4,13 +4,19 @@
 use stipple::prelude::*;
 
 use super::{PAD, avatar, caption, centered, link, loading};
-use crate::api::{Channel, Media, Picture, THUMBNAIL_ASPECT};
+use crate::api::{BANNER_ASPECT, Channel, Media, Picture, THUMBNAIL_ASPECT};
 use crate::app::{ChannelPage, Loadable, MinePage, State};
 use crate::format;
 
 /// A row of the owner's list of media, and the picture on it.
 const ROW_HEIGHT: f64 = 76.0;
 const PICTURE_HEIGHT: f64 = 60.0;
+/// What a list keeps clear for its scroll bar.
+const GUTTER: f64 = 14.0;
+/// Whether a channel can be deleted from the list of one's own. The site
+/// has its button switched off (`v-if="0"` in `ChannelsPage.vue`), and so
+/// has the app: what is behind it stays, for the day the site turns it on.
+pub const DELETE_CHANNEL: bool = false;
 
 pub fn view(state: &State, cx: &mut Cx<State>, page_id: u64, page: &MinePage) -> Element {
     let theme = *cx.theme();
@@ -78,15 +84,26 @@ fn channel_row(state: &State, cx: &mut Cx<State>, page_id: u64, channel: &Channe
     let manage = button(cx, "Manage")
         .a11y_label(format!("Manage {name}"))
         .on_tap(cx, move |s: &mut State| s.manage_channel(key.clone()));
-    let doomed = channel.clone();
-    let delete = Button::new("Delete")
-        .variant(Variant::Ghost)
+    let to = channel.clone();
+    let upload = Button::new("Upload")
+        .variant(Variant::Secondary)
         .view(cx)
-        .a11y_label(format!("Delete {name}"))
-        .on_tap(cx, move |s: &mut State| {
-            s.ask_delete(page_id, doomed.clone())
-        });
-    row(vec![who, delete, view, manage])
+        .a11y_label(format!("Upload to {name}"))
+        .on_tap(cx, move |s: &mut State| s.open_upload_to(&to));
+    let mut items = vec![who];
+    if DELETE_CHANNEL {
+        let doomed = channel.clone();
+        let delete = Button::new("Delete")
+            .variant(Variant::Ghost)
+            .view(cx)
+            .a11y_label(format!("Delete {name}"))
+            .on_tap(cx, move |s: &mut State| {
+                s.ask_delete(page_id, doomed.clone())
+            });
+        items.push(delete);
+    }
+    items.extend([upload, view, manage]);
+    row(items)
         .gap(theme.spacing.sm)
         .align(Align::Start, Align::Center)
         .padding(Insets::symmetric(0.0, theme.spacing.sm))
@@ -155,6 +172,15 @@ fn delete_dialog(cx: &mut Cx<State>, page_id: u64, page: &MinePage, channel: &Ch
 pub fn all_videos(state: &State, cx: &mut Cx<State>, page_id: u64, page: &ChannelPage) -> Element {
     let theme = *cx.theme();
     let all = &page.owner.all;
+    if let Some(media) = &page.owner.deleting {
+        super::manage::delete_dialog(
+            cx,
+            &title(media),
+            page.owner.removing,
+            move |s: &mut State| s.ask_delete_listed(page_id, None),
+            move |s: &mut State| s.delete_listed(page_id),
+        );
+    }
     let again = |cx: &mut Cx<State>| {
         let retry = Button::new("Try again")
             .variant(Variant::Secondary)
@@ -190,8 +216,17 @@ pub fn all_videos(state: &State, cx: &mut Cx<State>, page_id: u64, page: &Channe
             };
             return end.padding(Insets::symmetric(PAD, theme.spacing.sm));
         }
-        media_row(state, cx, &all.items[info.index])
+        media_row(state, cx, page_id, &all.items[info.index])
     })
+}
+
+/// What a media of the owner's list is called.
+fn title(media: &Media) -> String {
+    if media.name.is_empty() {
+        "(no title)".to_owned()
+    } else {
+        media.name.clone()
+    }
 }
 
 /// A word on a rounded patch: who can see a media, where it stands.
@@ -203,8 +238,10 @@ fn tag(cx: &Cx<State>, text: String, color: Color) -> Element {
         .radius(4.0)
 }
 
-/// One media of the owner's list. A tap opens its page.
-fn media_row(state: &State, cx: &mut Cx<State>, media: &Media) -> Element {
+/// One media of the owner's list. A tap opens its page; beside it, what
+/// the site lets an owner do from the list: manage it, add it to a
+/// playlist, delete it.
+fn media_row(state: &State, cx: &mut Cx<State>, page_id: u64, media: &Media) -> Element {
     let theme = *cx.theme();
     let p = theme.palette;
     let width = (PICTURE_HEIGHT / THUMBNAIL_ASPECT).round();
@@ -222,12 +259,36 @@ fn media_row(state: &State, cx: &mut Cx<State>, media: &Media) -> Element {
         .radius(6.0)
         .clip();
 
-    let name = if media.name.is_empty() {
-        "(no title)".to_owned()
-    } else {
-        media.name.clone()
-    };
+    let name = title(media);
     let title = label(cx, name.clone()).bold().ellipsis(Ellipsis::End);
+    let small = |cx: &mut Cx<State>, text: &str, variant, called: String| {
+        Button::new(text)
+            .variant(variant)
+            .view(cx)
+            .a11y_label(called)
+    };
+    let actions = {
+        let manage = small(cx, "Manage", Variant::Secondary, format!("Manage {name}"));
+        let add = small(
+            cx,
+            "Add to playlist",
+            Variant::Ghost,
+            format!("Add {name} to a playlist"),
+        );
+        let delete = small(cx, "Delete", Variant::Ghost, format!("Delete {name}"));
+        let (managed, added, doomed) = (media.clone(), media.clone(), media.clone());
+        row(vec![
+            add.on_tap(cx, move |s: &mut State| {
+                s.open_add_to_playlist(added.clone())
+            }),
+            manage.on_tap(cx, move |s: &mut State| s.manage_media(managed.clone())),
+            delete.on_tap(cx, move |s: &mut State| {
+                s.ask_delete_listed(page_id, Some(doomed.clone()))
+            }),
+        ])
+        .gap(theme.spacing.sm)
+        .align(Align::Start, Align::Center)
+    };
     // What the row is called says its standing too: it is read out whole.
     let mut called = vec![name];
     let mut about = Vec::new();
@@ -242,9 +303,10 @@ fn media_row(state: &State, cx: &mut Cx<State>, media: &Media) -> Element {
         };
         about.push(tag(cx, visibility, color));
     }
-    if let Some(status) = media.status_label() {
-        called.push(status.clone());
-        about.push(tag(cx, status, p.danger));
+    // In the words its page says it in.
+    if let Some((status, _)) = media.not_ready_words() {
+        called.push(status.to_owned());
+        about.push(tag(cx, status.to_owned(), p.danger));
     }
     let mut facts = Vec::new();
     if media.duration > 0.0 {
@@ -267,9 +329,18 @@ fn media_row(state: &State, cx: &mut Cx<State>, media: &Media) -> Element {
     ])
     .gap(theme.spacing.md)
     .align(Align::Start, Align::Center)
-    .height(ROW_HEIGHT)
-    .padding(Insets::symmetric(PAD, 0.0));
-    link(item, called.join(", ")).on_tap(cx, move |s: &mut State| s.open_media(open.clone()))
+    .grow(1.0)
+    .shrink(1.0);
+    let item =
+        link(item, called.join(", ")).on_tap(cx, move |s: &mut State| s.open_media(open.clone()));
+    row(vec![item, actions])
+        .gap(theme.spacing.md)
+        .align(Align::Start, Align::Center)
+        .height(ROW_HEIGHT)
+        // (A list's row is as wide as what it holds unless told: this
+        // one's buttons stand at its far end, clear of the scroll bar.)
+        .width(cx.window_size().width - GUTTER)
+        .padding(Insets::symmetric(PAD, 0.0))
 }
 
 /// A channel's settings: its name, its address, its pictures.
@@ -341,7 +412,21 @@ pub fn settings(
     ])
     .gap(theme.spacing.md)
     .align(Align::Start, Align::Center);
-    let banner = upload(cx, Picture::Banner);
+    // The banner as it shows over the channel's page, if there is one.
+    let mut banner = vec![upload(cx, Picture::Banner)];
+    let shown = channel.banner.as_deref();
+    if let Some(picture) = shown.and_then(|url| state.images.get(url)) {
+        let width = 360.0;
+        let picture = image(&picture)
+            .fit(ImageFit::Cover)
+            .width(width)
+            .height((width * BANNER_ASPECT).round())
+            .radius(6.0)
+            .clip()
+            .a11y_label("The channel's banner");
+        banner.insert(0, picture);
+    }
+    let banner = column(banner).gap(theme.spacing.sm);
 
     let sections = vec![
         section(cx, "Channel name", vec![name]),

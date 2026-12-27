@@ -146,6 +146,71 @@ pub fn clean_title(raw: &str) -> String {
     }
 }
 
+/// `text` after at least one and at most `most` ASCII digits it starts
+/// with.
+fn after_digits(text: &str, most: usize) -> Option<&str> {
+    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+    (1..=most).contains(&digits).then(|| &text[digits..])
+}
+
+/// `text` after `prefix`, whatever the case of either.
+fn after_ignoring_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = text.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &text[prefix.len()..])
+}
+
+/// Whether `word` numbers an episode: `S01E02`, `S2`, `E03`, `EP3`, `12`,
+/// `#12`, `03v2`, `第3話`.
+fn is_episode(word: &str) -> bool {
+    if let Some(rest) = after_ignoring_case(word, "s").and_then(|r| after_digits(r, 2)) {
+        let episode = after_ignoring_case(rest, "e").and_then(|r| after_digits(r, 3));
+        if rest.is_empty() || episode == Some("") {
+            return true;
+        }
+    }
+    for prefix in ["ep", "e"] {
+        let rest = after_ignoring_case(word, prefix).and_then(|r| after_digits(r, 3));
+        if rest == Some("") {
+            return true;
+        }
+    }
+    let plain = word.strip_prefix('#').unwrap_or(word);
+    if let Some(rest) = after_digits(plain, 3) {
+        let version = after_ignoring_case(rest, "v").and_then(|r| after_digits(r, 1));
+        if rest.is_empty() || version == Some("") {
+            return true;
+        }
+    }
+    let counted = word.strip_prefix('第').and_then(|r| r.strip_suffix('話'));
+    counted.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The series a video's title says it is an episode of, to start a new
+/// playlist's name from: `[Group] Some.Show.S01E02.1080p.mkv` gives
+/// `Some Show`. As the site guesses it (`AddUrlPage.vue`).
+pub fn series_name(title: &str) -> String {
+    let title = clean_title(title);
+    let words: Vec<&str> = title.split(is_space).filter(|w| !w.is_empty()).collect();
+    // The series ends where the first episode number starts, a dash
+    // before it included.
+    let cut = (0..words.len()).find(|&at| {
+        let dashed = words[at].strip_prefix('-');
+        let (word, next) = match dashed {
+            Some("") => (words.get(at + 1).copied().unwrap_or(""), at + 2),
+            Some(word) => (word, at + 1),
+            None => (words[at], at + 1),
+        };
+        // `EP 3`: the number may stand apart.
+        let apart = ["e", "ep"].iter().any(|p| word.eq_ignore_ascii_case(p))
+            && words
+                .get(next)
+                .is_some_and(|n| after_digits(n, 3) == Some(""));
+        is_episode(word) || apart
+    });
+    words[..cut.unwrap_or(words.len())].join(" ")
+}
+
 /// `text` with its `%xx` escapes read as UTF-8. `None` where one is cut
 /// short or they don't spell text, unless `lenient`, which leaves the
 /// former as they are and patches the latter.
@@ -334,6 +399,30 @@ mod tests {
             ("magnet:?dn=100%25+%zz+fun", "100% %zz fun"),
         ] {
             assert_eq!(name_from_url(url), name, "{url:?}");
+        }
+    }
+
+    /// As the site's `guessSeriesName` answers for these.
+    #[test]
+    fn a_series_is_what_stands_before_the_episode() {
+        for (title, series) in [
+            ("[Group] Some.Show.S01E02.1080p.mkv", "Some Show"),
+            ("[Group] Some Show - 03 (1080p) [ABCD1234].mkv", "Some Show"),
+            ("Some Show -03v2", "Some Show"),
+            ("Some Show EP 3 The Return", "Some Show"),
+            ("Some Show ep12", "Some Show"),
+            ("Some Show #7", "Some Show"),
+            ("Some Show s2", "Some Show"),
+            ("ある番組 第3話", "ある番組"),
+            // No episode: the whole title.
+            ("A Film", "A Film"),
+            ("2001 A Space Odyssey", "2001 A Space Odyssey"),
+            ("Blade Runner 2049", "Blade Runner 2049"),
+            // Nothing before the number: nothing to call the series.
+            ("03", ""),
+            ("", ""),
+        ] {
+            assert_eq!(series_name(title), series, "{title:?}");
         }
     }
 }

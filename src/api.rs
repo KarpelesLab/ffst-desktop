@@ -9,7 +9,7 @@ use klbfw::{Client, Config, Response, RestError, Token, json};
 use serde_json::Value;
 
 mod channels;
-pub use channels::{InPlaylist, Picture, picture_type};
+pub use channels::{BANNER_ASPECT, InPlaylist, Picture, picture_type};
 mod preferences;
 
 pub use preferences::{
@@ -167,6 +167,11 @@ pub struct Channel {
     pub followed: bool,
     /// Unix time it was made.
     pub created: i64,
+    /// Its banner, where it has one and the platform was asked for it.
+    pub banner: Option<String>,
+    /// The platform said whoever asked may change it (see
+    /// [`may_change`]): only where the channel itself was asked for.
+    pub manage: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -202,6 +207,9 @@ pub struct Media {
     /// Where the platform is with it: `valid` once it can be played,
     /// `preparing` while it is encoded (see [`Media::not_ready`]).
     pub status: String,
+    /// The platform said whoever asked may change it (see
+    /// [`may_change`]): only where the media itself was asked for.
+    pub manage: bool,
 }
 
 /// What the platform hands over to play a media.
@@ -314,6 +322,9 @@ pub struct Playlist {
     pub name_text: String,
     /// What it is about, on other sites.
     pub links: Vec<ExternalLink>,
+    /// How many keep it in their watchlist, and whether the user does.
+    pub followers: u64,
+    pub followed: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -414,26 +425,18 @@ impl Api {
 
     /// A channel, by its key (`VP-NET`) or its id.
     pub fn channel(&self, key: &str) -> Result<Channel> {
-        let r = self.get(&format!("Channel/{key}"), json!({}))?;
-        Ok(channel(r.data.as_ref().unwrap_or(&Value::Null)))
-    }
-
-    /// A channel's public playlists.
-    pub fn playlists(&self, channel_id: &str) -> Result<Vec<Playlist>> {
         let r = self.get(
-            "Channel/Playlist",
-            json!({
-                "Channel__": channel_id,
-                "Visibility": "public",
-                "results_per_page": 100,
-                "image_variation": [COVER],
-            }),
+            &format!("Channel/{key}"),
+            json!({ "image_variation": channels::BANNER }),
         )?;
-        Ok(list(r.data.as_ref(), playlist))
+        let mut channel = channel(r.data.as_ref().unwrap_or(&Value::Null));
+        channel.manage = may_change(r.access.as_ref(), &channel.id);
+        Ok(channel)
     }
 
     /// A playlist of a channel, each by its key or its id. Unlike
-    /// [`playlists`](Self::playlists), this also finds an unlisted one.
+    /// [`channel_playlists`](Self::channel_playlists), this also finds an
+    /// unlisted one.
     pub fn playlist(&self, channel: &str, key: &str) -> Result<Playlist> {
         let r = self.get(
             &format!("Channel/{channel}/Playlist/{key}"),
@@ -448,7 +451,11 @@ impl Api {
             &format!("Channel/{channel}/Media/{key}"),
             json!({ "_expand": "/Channel", "image_variation": [THUMBNAIL, POSTER] }),
         )?;
-        Ok(media(r.data.as_ref().unwrap_or(&Value::Null)))
+        let mut media = media(r.data.as_ref().unwrap_or(&Value::Null));
+        // (The answer says it of the media and of its channel.)
+        let access = r.access.as_ref();
+        media.manage = may_change(access, &media.id) || may_change(access, &media.channel_id);
+        Ok(media)
     }
 
     /// Start watching a media: the platform counts the view and says where
@@ -537,6 +544,14 @@ impl Api {
     }
 }
 
+/// Whether an answer's `access` says whoever asked may change the object
+/// `id`: the right to write, to administer, or the owner's. This is how
+/// the site decides to show an owner what is theirs to do.
+pub fn may_change(access: Option<&Value>, id: &str) -> bool {
+    let available = access.and_then(|a| a[id]["available"].as_str());
+    !id.is_empty() && matches!(available, Some("W" | "A" | "O"))
+}
+
 /// A string field: text as it is, a number as its digits, anything else
 /// empty.
 fn text(v: &Value, key: &str) -> String {
@@ -609,6 +624,8 @@ fn channel(v: &Value) -> Channel {
         followers: count(&v["Follows"]["Follow_Count"]),
         followed: flag(&v["Follows"]["Followed"]),
         created: unix(&v["Created"]),
+        banner: channels::banner(v),
+        manage: false,
     }
 }
 
@@ -639,6 +656,7 @@ fn media(v: &Value) -> Media {
         height: count(&v["Height"]) as u32,
         visibility: text(v, "Visibility"),
         status: text(v, "Status"),
+        manage: false,
     }
 }
 
@@ -751,6 +769,8 @@ fn playlist(v: &Value) -> Playlist {
         visibility: Visibility::read(&v["Visibility"]),
         name_text: text(v, "Name_Text__"),
         links: playlists::links(&v["External"]),
+        followers: count(&v["Follows"]["Follow_Count"]),
+        followed: flag(&v["Follows"]["Followed"]),
     }
 }
 
@@ -987,7 +1007,8 @@ mod live {
         };
         let videos = api.feed(&theirs, 1, None).expect("the channel's videos");
         assert!(videos.items.iter().all(|m| m.channel_id == channel.id));
-        api.playlists(&channel.id).expect("the channel's playlists");
+        api.channel_playlists(&channel.id, false, "", 1)
+            .expect("the channel's playlists");
 
         let whole = api.media(&channel.key, &first.key).expect("the media");
         assert_eq!(whole.id, first.id);

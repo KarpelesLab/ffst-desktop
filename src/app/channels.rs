@@ -44,6 +44,10 @@ pub struct Owner {
     pub saving: bool,
     /// The picture being sent to the platform.
     pub uploading: Option<Picture>,
+    /// The media of the list the "Delete video" dialog asks about, and
+    /// whether the platform is being asked to delete it.
+    pub deleting: Option<Media>,
+    pub removing: bool,
 }
 
 impl Owner {
@@ -55,6 +59,8 @@ impl Owner {
             name: TextInput::new(),
             saving: false,
             uploading: None,
+            deleting: None,
+            removing: false,
         }
     }
 
@@ -265,11 +271,22 @@ impl State {
                 if let Some(mine) = self.mine.ready_mut() {
                     mine.retain(|c| c.id != channel_id);
                 }
-                // Its page has nothing left to show.
+                // (It is known there by its key too.)
+                let keys = self.pages.iter().filter_map(|page| match &page.kind {
+                    PageKind::Channel(p) => p.channel.ready().filter(|c| c.id == channel_id),
+                    _ => None,
+                });
+                let mut names: Vec<String> = keys.map(|c| c.key.clone()).collect();
+                names.push(channel_id.to_owned());
+                self.managed.retain(|name| !names.contains(name));
+                // Its page has nothing left to show, nor have those of
+                // what it held, and the lists open hold its videos no more.
                 self.pages.retain(|page| match &page.kind {
                     PageKind::Channel(p) => p.channel.ready().is_none_or(|c| c.id != channel_id),
+                    PageKind::Playlist(p) => p.playlist.channel_id != channel_id,
                     _ => true,
                 });
+                self.drop_media(|media| media.channel_id == channel_id);
                 self.toast(
                     format!("The channel “{name}” was deleted."),
                     ToastKind::Success,
@@ -289,7 +306,7 @@ impl State {
 
     /// The channel page `page_id` with its channel's id, when the channel is
     /// the user's own.
-    fn owned(&mut self, page_id: u64) -> Option<(String, &mut ChannelPage)> {
+    pub(super) fn owned(&mut self, page_id: u64) -> Option<(String, &mut ChannelPage)> {
         let id = match self.page_mut(page_id).map(|p| &p.kind) {
             Some(PageKind::Channel(p)) => p.channel.ready()?.id.clone(),
             _ => return None,
@@ -303,6 +320,161 @@ impl State {
         }
     }
 
+    /// The channel of page `page_id` was read: what the platform said of
+    /// the user's right to change it counts from here on, as it does on
+    /// the site ([`owns`](Self::owns)).
+    pub(crate) fn channel_seen(&mut self, page_id: u64) {
+        let Some(PageKind::Channel(p)) = self.page_mut(page_id).map(|p| &p.kind) else {
+            return;
+        };
+        let Some(channel) = p.channel.ready() else {
+            return;
+        };
+        let (manage, names) = (channel.manage, [channel.id.clone(), channel.key.clone()]);
+        for name in names.into_iter().filter(|name| !name.is_empty()) {
+            match manage {
+                true => self.managed.insert(name),
+                false => self.managed.remove(&name),
+            };
+        }
+    }
+
+    /// A media was read. One the user may change is of a channel that is
+    /// theirs to manage: the site shows its owner's tabs on that alone.
+    pub(super) fn media_seen(&mut self, media: &Media) {
+        if !media.manage || !self.signed_in() {
+            return;
+        }
+        let key = media.channel.as_ref().map(|c| c.key.clone());
+        for name in [Some(media.channel_id.clone()), key].into_iter().flatten() {
+            if !name.is_empty() {
+                self.managed.insert(name);
+            }
+        }
+    }
+
+    /// Run `f` on every copy of a media the open pages hold: the cards of
+    /// their lists, the pages of the media themselves.
+    pub(super) fn each_media(&mut self, mut f: impl FnMut(&mut Media)) {
+        for page in &mut self.pages {
+            match &mut page.kind {
+                PageKind::Feed(p) => p.videos.items.iter_mut().for_each(&mut f),
+                PageKind::Channel(p) => {
+                    let lists = p.videos.items.iter_mut().chain(&mut p.owner.all.items);
+                    lists.chain(&mut p.owner.deleting).for_each(&mut f);
+                }
+                PageKind::Media(p) => {
+                    p.media.ready_mut().into_iter().for_each(&mut f);
+                    let queue = p.queue.as_mut().and_then(|q| q.items.ready_mut());
+                    for item in queue.into_iter().flatten() {
+                        f(&mut item.media);
+                    }
+                }
+                PageKind::Playlist(p) => {
+                    for item in p.items.ready_mut().into_iter().flatten() {
+                        f(&mut item.media);
+                    }
+                }
+                PageKind::Manage(p) => f(&mut p.media),
+                _ => {}
+            }
+        }
+    }
+
+    /// A media changed (its title, who sees it, its picture): every copy
+    /// of it the open pages hold says what `fresh` says.
+    pub(crate) fn tell_media(&mut self, fresh: &Media) {
+        if fresh.id.is_empty() {
+            return;
+        }
+        self.each_media(|media| {
+            if media.id != fresh.id {
+                return;
+            }
+            media.name = fresh.name.clone();
+            media.description = fresh.description.clone();
+            media.visibility = fresh.visibility.clone();
+            media.status = fresh.status.clone();
+            media.duration = fresh.duration;
+            // (A list's picture stays where `fresh` was read without.)
+            if fresh.thumbnail.is_some() {
+                media.thumbnail = fresh.thumbnail.clone();
+            }
+            if fresh.poster.is_some() {
+                media.poster = fresh.poster.clone();
+            }
+        });
+    }
+
+    /// Some media are no more (those `gone` says): the lists open hold
+    /// them no longer, their own pages close, and the playlists that had
+    /// them are read again.
+    pub(crate) fn drop_media(&mut self, gone: impl Fn(&Media) -> bool) {
+        self.pages.retain(|page| match &page.kind {
+            PageKind::Media(p) => !p.media.ready().is_some_and(&gone),
+            PageKind::Manage(p) => !gone(&p.media),
+            _ => true,
+        });
+        let mut playlists = Vec::new();
+        for page in &mut self.pages {
+            let lists = match &mut page.kind {
+                PageKind::Feed(p) => vec![&mut p.videos],
+                PageKind::Channel(p) => vec![&mut p.videos, &mut p.owner.all],
+                PageKind::Playlist(p) => {
+                    let items = p.items.ready().into_iter().flatten();
+                    if items.into_iter().any(|item| gone(&item.media)) {
+                        playlists.push(page.id);
+                    }
+                    Vec::new()
+                }
+                _ => Vec::new(),
+            };
+            for list in lists {
+                let before = list.items.len();
+                list.items.retain(|media| !gone(media));
+                let dropped = (before - list.items.len()) as u64;
+                list.total = list.total.saturating_sub(dropped);
+            }
+        }
+        for id in playlists {
+            self.load_playlist(id);
+        }
+    }
+
+    /// A channel has a new name: every copy of it says so, on the pages
+    /// open, on the cards of their lists, and where videos are added.
+    fn tell_channel_name(&mut self, channel_id: &str, name: &str) {
+        self.each_channel(channel_id, |c| c.name = name.to_owned());
+        self.each_media(|media| {
+            if let Some(channel) = &mut media.channel
+                && channel.id == channel_id
+            {
+                channel.name = name.to_owned();
+            }
+        });
+        for channel in self.mine.ready_mut().into_iter().flatten() {
+            if channel.id == channel_id {
+                channel.name = name.to_owned();
+            }
+        }
+        for page in &mut self.pages {
+            match &mut page.kind {
+                PageKind::Playlist(p) if p.playlist.channel_id == channel_id => {
+                    p.channel_name = name.to_owned();
+                }
+                PageKind::Media(p) => {
+                    if let Some(queue) = &mut p.queue
+                        && queue.playlist.channel_id == channel_id
+                    {
+                        queue.channel_name = name.to_owned();
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.uploads.channel_renamed(channel_id, name);
+    }
+
     /// Which channels are the user's is known (again): load what the
     /// channel pages open were waiting to show their owner.
     pub(super) fn owners_known(&mut self) {
@@ -310,6 +482,8 @@ impl State {
         for id in ids {
             self.load_owner(id);
         }
+        // The Upload page may have been waiting for a channel to add to.
+        self.load_upload_playlists(false);
     }
 
     /// Load what the tab of a channel page shows its owner, if that is
@@ -463,12 +637,7 @@ impl State {
         }
         match result {
             Ok(()) => {
-                self.each_channel(channel_id, |c| c.name = name.clone());
-                for channel in self.mine.ready_mut().into_iter().flatten() {
-                    if channel.id == channel_id {
-                        channel.name = name.clone();
-                    }
-                }
+                self.tell_channel_name(channel_id, &name);
                 self.toast("The channel was renamed.", ToastKind::Success);
             }
             Err(e) => self.toast(e.message, ToastKind::Error),
@@ -747,5 +916,164 @@ mod tests {
         assert!(small.message.contains("512×512") && small.message.contains("64×64"));
         assert!(check_picture(&png(512, 512), Picture::Banner).is_err());
         assert!(check_picture(b"GIF89a", Picture::Icon).is_err());
+    }
+
+    // ---- Whose a channel is, and the copies that follow a change -----------
+
+    /// The platform's word makes a channel one's own, listed or not, for
+    /// as long as it says so and whoever it said it to is signed in.
+    #[test]
+    fn a_channel_is_ones_own_where_the_platform_says_so() {
+        let mut s = state();
+        let theirs = Channel {
+            manage: true,
+            ..channel(9)
+        };
+        let id = open(&mut s, theirs, ChannelTab::All);
+        assert!(!s.owns("chan-9"));
+        s.channel_seen(id);
+        assert!(s.owns("chan-9") && s.owns("key9") && !s.owns("chan-8"));
+        // Its owner's list loads as for one listed.
+        s.load_owner(id);
+        assert!(owner(&s).all.loading);
+
+        // A media the user may change says the same of its channel.
+        let mut theirs = media("x");
+        theirs.channel_id = "chan-8".into();
+        s.media_seen(&theirs);
+        assert!(!s.owns("chan-8"));
+        theirs.manage = true;
+        s.media_seen(&theirs);
+        assert!(s.owns("chan-8"));
+
+        // Read again without the right, it is theirs no more.
+        if let Some(PageKind::Channel(p)) = s.page_mut(id).map(|p| &mut p.kind) {
+            p.channel = Loadable::Ready(channel(9));
+        }
+        s.channel_seen(id);
+        assert!(!s.owns("chan-9") && !s.owns("key9"));
+        // Nor is anything, once signed out.
+        s.sign_out();
+        assert!(!s.owns("chan-8"));
+    }
+
+    /// The pages open on what a channel holds: the home feed with two of
+    /// its videos and one of another's, the page of one, a playlist of
+    /// its own.
+    fn with_copies() -> State {
+        let mut s = state();
+        let of = |key: &str, n: u32| Media {
+            channel_id: format!("chan-{n}"),
+            name: format!("Video {key}"),
+            channel: Some(channel(n)),
+            ..media(key)
+        };
+        let home = s.pages[0].id;
+        let listed = api::Page {
+            items: vec![of("a", 1), of("b", 2), of("c", 1)],
+            pages: 1,
+            total: 3,
+        };
+        s.videos_loaded(home, 0, Ok(listed));
+        s.open_media(of("a", 1));
+        let playlist = api::Playlist {
+            id: "chpls-1".into(),
+            channel_id: "chan-1".into(),
+            ..api::Playlist::default()
+        };
+        s.open_playlist(playlist, "Channel 1".into());
+        let page = s.top().id;
+        let item = api::PlaylistItem {
+            id: "chpli-1".into(),
+            index: 1,
+            media: of("a", 1),
+        };
+        s.playlist_items_loaded(page, 1, Ok(vec![item]));
+        s
+    }
+
+    fn home(s: &State) -> &Videos {
+        match &s.pages[0].kind {
+            PageKind::Feed(p) => &p.videos,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn a_channels_new_name_reaches_its_cards_and_its_playlists() {
+        let mut s = with_copies();
+        s.uploads.extra.push(channel(1));
+        let id = open(&mut s, channel(1), ChannelTab::Settings);
+        s.channel_renamed(id, "chan-1", "Renamed".into(), Ok(()));
+        let names: Vec<&str> = home(&s)
+            .items
+            .iter()
+            .map(|m| m.channel.as_ref().unwrap().name.as_str())
+            .collect();
+        assert_eq!(names, ["Renamed", "Channel 2", "Renamed"]);
+        let PageKind::Media(page) = &s.pages[1].kind else {
+            unreachable!()
+        };
+        let on_media = page.media.ready().unwrap().channel.as_ref().unwrap();
+        assert_eq!(on_media.name, "Renamed");
+        let PageKind::Playlist(page) = &s.pages[2].kind else {
+            unreachable!()
+        };
+        assert_eq!(page.channel_name, "Renamed");
+        let item = &page.items.ready().unwrap()[0];
+        assert_eq!(item.media.channel.as_ref().unwrap().name, "Renamed");
+        assert_eq!(s.uploads.extra[0].name, "Renamed");
+    }
+
+    #[test]
+    fn a_video_changed_says_so_on_every_card_of_it() {
+        let mut s = with_copies();
+        let fresh = Media {
+            name: "A new title".into(),
+            visibility: "private".into(),
+            status: "valid".into(),
+            thumbnail: Some("https://sample/new".into()),
+            // (Read without what the cards count.)
+            likes: 0,
+            ..media("a")
+        };
+        if let PageKind::Feed(p) = &mut s.pages[0].kind {
+            p.videos.items[0].likes = 7;
+            p.videos.items[0].thumbnail = Some("https://sample/old".into());
+        }
+        s.tell_media(&fresh);
+        let card = &home(&s).items[0];
+        assert_eq!((card.name.as_str(), card.likes), ("A new title", 7));
+        assert_eq!(card.visibility, "private");
+        assert_eq!(card.thumbnail.as_deref(), Some("https://sample/new"));
+        assert_eq!(home(&s).items[2].name, "Video c");
+        let PageKind::Playlist(page) = &s.pages[2].kind else {
+            unreachable!()
+        };
+        assert_eq!(page.items.ready().unwrap()[0].media.name, "A new title");
+        // One read without a picture keeps the card's.
+        s.tell_media(&Media {
+            thumbnail: None,
+            ..fresh
+        });
+        assert!(home(&s).items[0].thumbnail.is_some());
+    }
+
+    #[test]
+    fn a_channel_deleted_takes_its_videos_off_the_lists_and_closes_their_pages() {
+        let mut s = with_copies();
+        s.open_mine();
+        let id = s.top().id;
+        s.ask_delete(id, channel(1));
+        s.delete_confirmation().set_text("Channel 1");
+        s.delete_channel(id);
+        s.channel_deleted(id, "chan-1", Ok(()));
+        let keys: Vec<&str> = home(&s).items.iter().map(|m| m.key.as_str()).collect();
+        assert_eq!(keys, ["b"]);
+        assert_eq!(home(&s).total, 1);
+        // The video's page and the playlist's went; the list of one's
+        // channels stays.
+        assert_eq!(s.pages.len(), 2);
+        assert!(matches!(s.top().kind, PageKind::Mine(_)));
     }
 }

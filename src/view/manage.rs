@@ -23,17 +23,7 @@ const THUMBNAIL: f64 = 200.0;
 /// to play: `size` large.
 pub fn not_ready(state: &State, cx: &mut Cx<State>, media: &Media, size: Size) -> Element {
     let theme = *cx.theme();
-    let (title, about) = match media.status.as_str() {
-        "preparing" => (
-            "This video is being prepared",
-            "It is being encoded. This page shows it as soon as it is ready.",
-        ),
-        "deleted" => (
-            "This video has been deleted",
-            "The video you are looking for has been deleted.",
-        ),
-        _ => ("This video is not ready yet", "Please check back later."),
-    };
+    let (title, about) = media.not_ready_words().unwrap_or_default();
     let mut layers = vec![Element::boxed(BoxStyle::filled(Color::BLACK))];
     let poster = [&media.poster, &media.thumbnail]
         .into_iter()
@@ -108,7 +98,13 @@ pub fn view(state: &State, cx: &mut Cx<State>, page_id: u64, page: &ManagePage) 
         ManageTab::Info => parts.push(info(cx, details)),
     }
     if page.confirm == Some(Confirm::Media) {
-        delete_dialog(cx, page_id, page);
+        delete_dialog(
+            cx,
+            page.name(),
+            page.busy,
+            move |s: &mut State| s.manage_confirm(page_id, None),
+            move |s: &mut State| s.delete_media(page_id),
+        );
     }
 
     let content = column(parts).gap(theme.spacing.md).width(width);
@@ -202,35 +198,33 @@ fn edit(cx: &mut Cx<State>, page_id: u64, page: &ManagePage) -> Element {
     .gap(theme.spacing.md)
 }
 
-fn delete_dialog(cx: &mut Cx<State>, page_id: u64, page: &ManagePage) {
+/// Ask whether to delete the video called `name`, wherever that is asked
+/// from: `cancel` takes the question back, `delete` does it. `busy` while
+/// the platform is being asked to.
+pub fn delete_dialog(
+    cx: &mut Cx<State>,
+    name: &str,
+    busy: bool,
+    cancel: impl FnMut(&mut State) + Copy + 'static,
+    delete: impl FnMut(&mut State) + 'static,
+) {
     let theme = *cx.theme();
-    let cancel = act(cx, quiet("Cancel"), page.busy, move |s: &mut State| {
-        s.manage_confirm(page_id, None)
-    });
-    let delete = Button::new(if page.busy {
-        "Deleting…"
-    } else {
-        "Delete video"
-    })
-    .variant(Variant::Danger);
-    let delete = act(cx, delete, page.busy, move |s: &mut State| {
-        s.delete_media(page_id)
-    });
+    let no = act(cx, quiet("Cancel"), busy, cancel);
+    let go = Button::new(if busy { "Deleting…" } else { "Delete video" });
+    let delete = act(cx, go.variant(Variant::Danger), busy, delete);
     let body = column(vec![
         paragraph(
             cx,
             "Are you sure you want to delete this video? This can't be undone.",
         ),
-        panel(cx).children(vec![label(cx, page.name().to_owned()).bold().wrap()]),
+        panel(cx).children(vec![label(cx, name.to_owned()).bold().wrap()]),
     ])
     .gap(theme.spacing.md);
-    dialog(cx, "Delete video", move |s: &mut State| {
-        s.manage_confirm(page_id, None)
-    })
-    .children(vec![body])
-    .actions(vec![cancel, delete])
-    .width(420.0)
-    .open(cx);
+    dialog(cx, "Delete video", cancel)
+        .children(vec![body])
+        .actions(vec![no, delete])
+        .width(420.0)
+        .open(cx);
 }
 
 // ---- The video -------------------------------------------------------------

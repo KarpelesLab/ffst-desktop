@@ -8,11 +8,26 @@ use std::io::Cursor;
 use klbfw::json;
 use serde_json::Value;
 
-use super::{Api, Channel, Error, Media, Page, Result, THUMBNAIL, channel, media, page_of};
+use super::{
+    Api, Channel, Error, Media, Page, Result, THUMBNAIL, channel, media, optional, page_of,
+};
 
 /// How many media a page of an owner's listing holds: what the site asks
 /// for.
 const OWNER_PAGE_SIZE: u32 = 50;
+
+/// A channel's banner, as the site asks for it to show it.
+pub(super) const BANNER: &str = "scale_crop=750x250&format=webp&alias=banner_preview";
+/// What a banner is cropped to, height over width.
+pub const BANNER_ASPECT: f64 = 250.0 / 750.0;
+
+/// Where a channel's banner is, if it has one: among its resources, in
+/// the size asked for, else as it was uploaded.
+pub(super) fn banner(channel: &Value) -> Option<String> {
+    let resources = channel["Resources"].as_array()?;
+    let image = &resources.iter().find(|r| r["Type"] == "banner")?["Image"];
+    optional(&image["Variation"], "banner_preview").or_else(|| optional(image, "Url"))
+}
 
 /// Which of a channel's media its owner lists, by whether a playlist holds
 /// them.
@@ -77,15 +92,6 @@ impl Media {
             "unlisted" => "Unlisted".into(),
             "private" => "Private".into(),
             other => other.to_owned(),
-        }
-    }
-
-    /// Where its preparation stands, when it isn't done (or failed): the
-    /// platform's own word for it, which only `valid` is known of.
-    pub fn status_label(&self) -> Option<String> {
-        match self.status.as_str() {
-            "" | "valid" => None,
-            status => Some(format!("Not ready ({status})")),
         }
     }
 }
@@ -208,18 +214,18 @@ mod tests {
             "Channel": {"Channel__": "chan-1", "Key": "mine", "Name": "Mine"},
         }));
         assert_eq!(m.visibility_label(), "Private");
-        assert_eq!(m.status_label().as_deref(), Some("Not ready (processing)"));
+        assert!(m.not_ready());
         // Never published: listed by when it was made.
         assert_eq!(m.published, 1791820318);
         assert_eq!(m.channel.as_ref().unwrap().key, "mine");
 
         let m = media(&json!({"Key": "k2", "Visibility": "unlisted", "Status": "valid"}));
         assert_eq!(m.visibility_label(), "Unlisted");
-        assert_eq!(m.status_label(), None);
+        assert!(!m.not_ready());
         // A listing that doesn't say stays silent.
         let m = media(&json!({"Key": "k3"}));
         assert_eq!(m.visibility_label(), "");
-        assert_eq!(m.status_label(), None);
+        assert!(!m.not_ready());
     }
 
     /// A channel as `GET Channel` lists the user's own.
@@ -235,6 +241,60 @@ mod tests {
         assert_eq!((c.id.as_str(), c.key.as_str()), ("chan-1", "mine"));
         assert_eq!(c.created, 1759389828);
         assert_eq!(channel(&json!({"Key": "k"})).created, 0);
+    }
+
+    /// The resources of a channel as `GET Channel/VP-NET` answers them
+    /// (its icon, read live), with a banner in the same shape.
+    #[test]
+    fn a_channels_banner_is_among_its_resources() {
+        let resource = |kind: &str, image: Value| json!({ "Type": kind, "Image": image });
+        let icon = resource(
+            "icon",
+            json!({
+                "Url": "https://static/icon",
+                "Variation": { "banner_preview": "https://static/icon-750" },
+            }),
+        );
+        let sized = json!({
+            "Url": "https://static/banner",
+            "banner_preview": "https://static/banner-750",
+            "Variation": { "banner_preview": "https://static/banner-750" },
+        });
+        let c = channel(&json!({ "Resources": [icon.clone(), resource("banner", sized)] }));
+        assert_eq!(c.banner.as_deref(), Some("https://static/banner-750"));
+        // Not asked for in a size: as it was uploaded.
+        let whole = resource("banner", json!({ "Url": "https://static/banner" }));
+        let c = channel(&json!({ "Resources": [icon.clone(), whole] }));
+        assert_eq!(c.banner.as_deref(), Some("https://static/banner"));
+        assert_eq!(channel(&json!({ "Resources": [icon] })).banner, None);
+        assert_eq!(channel(&json!({ "Key": "k" })).banner, None);
+    }
+
+    /// The `access` of an answer, as the site reads it for a channel and
+    /// for a media.
+    #[test]
+    fn the_platform_says_who_may_change_what() {
+        let access =
+            |available: &str| json!({ "chan-1": { "required": "R", "available": available } });
+        for (available, may) in [
+            ("R", false),
+            ("W", true),
+            ("A", true),
+            ("O", true),
+            ("", false),
+        ] {
+            assert_eq!(
+                super::super::may_change(Some(&access(available)), "chan-1"),
+                may
+            );
+        }
+        // Said of another object, or of none, or not said.
+        assert!(!super::super::may_change(Some(&access("O")), "chan-2"));
+        assert!(!super::super::may_change(
+            Some(&json!({ "": { "available": "O" } })),
+            ""
+        ));
+        assert!(!super::super::may_change(None, "chan-1"));
     }
 
     #[test]

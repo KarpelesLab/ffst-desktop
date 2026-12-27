@@ -6,8 +6,11 @@
 //! platform, and the playlist is read again once the platform answered: it
 //! has the last word on the order and the count.
 
+use regex::{Captures, Regex, RegexBuilder};
+use serde_json::{Map, Value};
 use stipple::prelude::*;
 use stipple::video::VideoStatus;
+use stipple::widgets::ScrollAlign;
 
 use super::{Loadable, MediaPage, Page, PageKind, PlaylistPage, State};
 use crate::api::playlists as calls;
@@ -25,14 +28,35 @@ pub struct Queue {
     pub items: Loadable<Vec<PlaylistItem>>,
     /// Which of `items` the page plays.
     pub at: Option<usize>,
+    /// The list of them beside the video.
+    pub list: ListState,
     /// The video an address asked for, by its place or its key, until the
     /// items are there to find it among.
     want: Option<String>,
 }
 
 impl Queue {
+    fn new(channel: String, playlist: Playlist, channel_name: String) -> Self {
+        Queue {
+            channel,
+            playlist,
+            channel_name,
+            items: Loadable::Loading,
+            at: None,
+            list: ListState::new(SelectionMode::None),
+            want: None,
+        }
+    }
+
     pub fn items(&self) -> &[PlaylistItem] {
         self.items.ready().map_or(&[], Vec::as_slice)
+    }
+
+    /// Play the video at `at`, which its list shows in its middle.
+    fn play(&mut self, at: usize) {
+        self.at = Some(at);
+        self.want = None;
+        self.list.scroll_to_row(at, ScrollAlign::Center);
     }
 
     /// The nearest video there is to play after the one playing, or
@@ -87,6 +111,12 @@ pub enum PlaylistDialog {
         item_id: String,
         name: String,
     },
+    /// Give an item the place typed.
+    Move {
+        page_id: u64,
+        item_id: String,
+        name: String,
+    },
     /// Pick among the channel's videos what to add.
     AddVideos {
         page_id: u64,
@@ -120,6 +150,49 @@ impl Addable {
     }
 }
 
+/// A channel's playlists as its page lists them: a page at a time as the
+/// list is scrolled, and those whose names start with what was searched
+/// for. (The playlists themselves are the page's `playlists`.)
+#[derive(Debug)]
+pub struct ChannelPlaylists {
+    /// What to look for at the start of their names.
+    pub search: TextInput,
+    /// What the list showing was asked for with.
+    pub asked: String,
+    /// The last page loaded; 0 before the first.
+    pub page: u32,
+    pub pages: u32,
+    pub total: u64,
+    pub loading: bool,
+    /// Why the last page asked for didn't come.
+    pub error: Option<String>,
+    pub list: ListState,
+    /// Counts the times the list started over, so the answer to a request
+    /// made before the last one is dropped.
+    epoch: u64,
+}
+
+impl ChannelPlaylists {
+    pub(super) fn new() -> Self {
+        ChannelPlaylists {
+            search: TextInput::new(),
+            asked: String::new(),
+            page: 0,
+            pages: 0,
+            total: 0,
+            loading: false,
+            error: None,
+            list: ListState::new(SelectionMode::None),
+            epoch: 0,
+        }
+    }
+
+    /// Whether there may be more to load.
+    pub fn has_more(&self) -> bool {
+        self.page == 0 || self.page < self.pages
+    }
+}
+
 /// What the playlists' dialogs hold.
 #[derive(Debug)]
 pub struct PlaylistUi {
@@ -128,12 +201,25 @@ pub struct PlaylistUi {
     pub busy: bool,
     /// A playlist's name, new or changed.
     pub name: TextInput,
+    /// Renaming: the playlist's name in each language it has one in, as
+    /// the dialog has them so far.
+    pub names: Loadable<Vec<(String, String)>>,
+    /// Which of `names` the field holds.
+    pub language: Select,
+    held: usize,
+    /// Which of `names` the page shows.
+    shown: usize,
+    /// The place to move an item to.
+    pub position: TextInput,
     /// Who a new playlist is for.
     pub visibility: Select,
     /// Bulk rename: what to find in the titles, and what to put there.
     pub find: TextInput,
     pub replace: TextInput,
     pub ignore_case: bool,
+    /// What to find is a regular expression, and what to put there may
+    /// name its groups.
+    pub regex: bool,
     /// A link to add: where to, and the id there.
     pub provider: Select,
     pub link_id: TextInput,
@@ -155,10 +241,16 @@ impl PlaylistUi {
             dialog: None,
             busy: false,
             name: TextInput::new(),
+            names: Loadable::Ready(Vec::new()),
+            language: Select::new(Some(0)),
+            held: 0,
+            shown: 0,
+            position: TextInput::new(),
             visibility: Select::new(Some(2)),
             find: TextInput::new(),
             replace: TextInput::new(),
             ignore_case: false,
+            regex: true,
             provider: Select::new(Some(0)),
             link_id: TextInput::new(),
             confirm_link: None,
@@ -209,6 +301,158 @@ fn replace_all(text: &str, find: &str, with: &str, ignore_case: bool) -> String 
     out
 }
 
+/// A part of what a regular expression's matches are replaced with.
+#[derive(Debug, PartialEq)]
+enum Piece {
+    Text(String),
+    /// What a group caught, by its number.
+    Group(usize),
+    /// What a group caught, by its name.
+    Named(String),
+    /// All that matched, and the text before it, and after.
+    Match,
+    Before,
+    After,
+}
+
+/// What to put in the place of a match, read as JavaScript reads the
+/// second argument of `replace`, which is what the site hands this to:
+/// `$1` to `$99` for the groups there are (`groups` of them), `$<name>`
+/// where some are `named`, `$&` for the match, `` $` `` and `$'` for what
+/// is around it, `$$` for a dollar. Anything else stands for itself, a
+/// `$3` where there is no third group included.
+fn pieces(with: &str, groups: usize, named: bool) -> Vec<Piece> {
+    let chars: Vec<char> = with.chars().collect();
+    let mut out = Vec::new();
+    let mut text = String::new();
+    let digit = |i: usize| {
+        chars
+            .get(i)
+            .and_then(|c| c.to_digit(10))
+            .map(|d| d as usize)
+    };
+    let mut i = 0;
+    while i < chars.len() {
+        let (piece, length) = match (chars[i], chars.get(i + 1)) {
+            ('$', Some('$')) => (Piece::Text("$".into()), 2),
+            ('$', Some('&')) => (Piece::Match, 2),
+            ('$', Some('`')) => (Piece::Before, 2),
+            ('$', Some('\'')) => (Piece::After, 2),
+            ('$', Some('<')) if named => match chars[i + 2..].iter().position(|c| *c == '>') {
+                Some(end) => {
+                    let name = chars[i + 2..i + 2 + end].iter().collect();
+                    (Piece::Named(name), end + 3)
+                }
+                None => (Piece::Text("$".into()), 1),
+            },
+            ('$', Some(_)) => {
+                let two = digit(i + 1).zip(digit(i + 2)).map(|(a, b)| a * 10 + b);
+                match (two, digit(i + 1)) {
+                    (Some(n), _) if (1..=groups).contains(&n) => (Piece::Group(n), 3),
+                    (_, Some(n)) if (1..=groups).contains(&n) => (Piece::Group(n), 2),
+                    _ => (Piece::Text("$".into()), 1),
+                }
+            }
+            (c, _) => (Piece::Text(c.into()), 1),
+        };
+        match piece {
+            Piece::Text(t) => text.push_str(&t),
+            piece => {
+                if !text.is_empty() {
+                    out.push(Piece::Text(std::mem::take(&mut text)));
+                }
+                out.push(piece);
+            }
+        }
+        i += length;
+    }
+    if !text.is_empty() {
+        out.push(Piece::Text(text));
+    }
+    out
+}
+
+/// Why `find` isn't a regular expression the app reads, in a line. (The
+/// crate's own account draws the pattern with a mark under the fault,
+/// and says what it is on its last line.)
+fn unreadable(error: &regex::Error) -> String {
+    match error {
+        regex::Error::Syntax(account) => {
+            let why = account
+                .lines()
+                .rev()
+                .find_map(|line| line.trim().strip_prefix("error: "))
+                .unwrap_or("it can't be read");
+            format!("This isn't a regular expression the app reads: {why}.")
+        }
+        regex::Error::CompiledTooBig(_) => "This regular expression is too large.".into(),
+        other => other.to_string(),
+    }
+}
+
+/// How a bulk rename changes a title.
+enum Rename {
+    /// Every `find`, as it is written, becomes `with`.
+    Plain {
+        find: String,
+        with: String,
+        ignore_case: bool,
+    },
+    /// Every match of a regular expression becomes what the pieces say.
+    Matches(Regex, Vec<Piece>),
+}
+
+impl Rename {
+    /// What the dialog asks for; `None` with nothing to find, and why not
+    /// when what is to find is no regular expression.
+    fn new(find: &str, with: &str, ignore_case: bool, regex: bool) -> Result<Option<Self>, String> {
+        if find.is_empty() {
+            return Ok(None);
+        }
+        if !regex {
+            return Ok(Some(Rename::Plain {
+                find: find.to_owned(),
+                with: with.to_owned(),
+                ignore_case,
+            }));
+        }
+        let found = RegexBuilder::new(find)
+            .case_insensitive(ignore_case)
+            .size_limit(1 << 20)
+            .build()
+            .map_err(|e| unreadable(&e))?;
+        let named = found.capture_names().flatten().next().is_some();
+        let with = pieces(with, found.captures_len() - 1, named);
+        Ok(Some(Rename::Matches(found, with)))
+    }
+
+    fn apply(&self, title: &str) -> String {
+        let (found, with) = match self {
+            Rename::Plain {
+                find,
+                with,
+                ignore_case,
+            } => return replace_all(title, find, with, *ignore_case),
+            Rename::Matches(found, with) => (found, with),
+        };
+        let replaced = found.replace_all(title, |caught: &Captures| {
+            let all = caught.get(0).expect("a match has its whole");
+            let group = |group: Option<regex::Match>| group.map_or("", |m| m.as_str()).to_owned();
+            with.iter()
+                .map(|piece| match piece {
+                    Piece::Text(text) => text.clone(),
+                    Piece::Group(n) => group(caught.get(*n)),
+                    Piece::Named(name) => group(caught.name(name)),
+                    Piece::Match => all.as_str().to_owned(),
+                    Piece::Before => title[..all.start()].to_owned(),
+                    Piece::After => title[all.end()..].to_owned(),
+                })
+                .collect::<String>()
+        });
+        replaced.into_owned()
+    }
+}
+
 /// Number the items again, from 1, as the platform will have.
 fn renumber(items: &mut [PlaylistItem]) {
     for (i, item) in items.iter_mut().enumerate() {
@@ -230,6 +474,19 @@ impl PlaylistPage {
         };
         page.show_visibility();
         page
+    }
+
+    /// Show the playlist as followed by the user, or not, and count them
+    /// among those who do.
+    fn set_followed(&mut self, followed: bool) {
+        let playlist = &mut self.playlist;
+        if playlist.followed != followed {
+            playlist.followed = followed;
+            playlist.followers = match followed {
+                true => playlist.followers + 1,
+                false => playlist.followers.saturating_sub(1),
+            };
+        }
     }
 
     /// The visibility menu says what the playlist is.
@@ -403,10 +660,185 @@ impl State {
         }
     }
 
+    // ---- A channel's playlists -------------------------------------------
+
+    fn channel_page(&mut self, page_id: u64) -> Option<&mut super::ChannelPage> {
+        match self.page_mut(page_id).map(|p| &mut p.kind) {
+            Some(PageKind::Channel(p)) => Some(p),
+            _ => None,
+        }
+    }
+
+    /// List the playlists of the channel of page `page_id` from their
+    /// first page: those whose names start with what its search field
+    /// holds, all of them with nothing there.
+    pub(super) fn load_channel_playlists(&mut self, page_id: u64) {
+        let Some(p) = self.channel_page(page_id) else {
+            return;
+        };
+        let list = &mut p.listing;
+        list.epoch += 1;
+        list.page = 0;
+        list.pages = 0;
+        list.loading = false;
+        list.asked = list.search.text().trim().to_owned();
+        // (What it listed stays up while what was looked for is fetched.)
+        if !matches!(p.playlists, Some(Loadable::Ready(_))) {
+            p.playlists = Some(Loadable::Loading);
+        }
+        self.more_channel_playlists(page_id);
+    }
+
+    /// Load the next page of a channel's playlists.
+    pub fn more_channel_playlists(&mut self, page_id: u64) {
+        let Some(p) = self.channel_page(page_id) else {
+            return;
+        };
+        let Some(channel) = p.channel.ready().map(|c| c.id.clone()) else {
+            return;
+        };
+        let list = &mut p.listing;
+        if list.loading || !list.has_more() {
+            return;
+        }
+        list.loading = true;
+        list.error = None;
+        let (search, next, epoch) = (list.asked.clone(), list.page + 1, list.epoch);
+        // Its owner sees them all, the others the public ones.
+        let all = self.owns(&channel);
+        self.run(
+            move |api| api.channel_playlists(&channel, all, &search, next),
+            move |s, page| s.channel_playlists_loaded(page_id, epoch, page),
+        );
+    }
+
+    pub(crate) fn channel_playlists_loaded(
+        &mut self,
+        page_id: u64,
+        epoch: u64,
+        page: api::Result<api::Page<Playlist>>,
+    ) {
+        let Some(p) = self.channel_page(page_id) else {
+            return;
+        };
+        let list = &mut p.listing;
+        if list.epoch != epoch {
+            return;
+        }
+        list.loading = false;
+        match (page, &mut p.playlists) {
+            // The first page takes the place of what was listed.
+            (Ok(page), _) if list.page == 0 => {
+                list.page = 1;
+                list.pages = page.pages.max(1);
+                list.total = page.total.max(page.items.len() as u64);
+                list.list.scroll_to_row(0, ScrollAlign::Start);
+                p.playlists = Some(Loadable::Ready(page.items));
+            }
+            (Ok(page), Some(Loadable::Ready(listed))) => {
+                list.page += 1;
+                list.pages = match page.items.is_empty() {
+                    true => list.page,
+                    false => page.pages.max(list.page),
+                };
+                listed.extend(page.items);
+                list.total = page.total.max(listed.len() as u64);
+            }
+            (Ok(_), _) => {}
+            // What is listed still is; its end says why no more came.
+            (Err(e), Some(Loadable::Ready(_))) => list.error = Some(e.message),
+            (Err(e), _) => p.playlists = Some(Loadable::Failed(e.message)),
+        }
+    }
+
+    /// The search field over a channel's playlists was submitted.
+    pub fn search_channel_playlists(&mut self, page_id: u64) {
+        let Some(p) = self.channel_page(page_id) else {
+            return;
+        };
+        let list = &p.listing;
+        // (Asked again for the same, where it didn't come.)
+        if list.search.text().trim() != list.asked || list.error.is_some() {
+            self.load_channel_playlists(page_id);
+        }
+    }
+
+    /// Look for nothing among a channel's playlists: list them all.
+    pub fn clear_playlist_search(&mut self, page_id: u64) {
+        if let Some(p) = self.channel_page(page_id) {
+            p.listing.search.set_text("");
+            self.search_channel_playlists(page_id);
+        }
+    }
+
+    /// The list of the playlists of the channel page showing, and the
+    /// field that searches them, for their widgets.
+    pub fn channel_playlist_list(&mut self) -> &mut ListState {
+        match self.pages.last_mut().map(|p| &mut p.kind) {
+            Some(PageKind::Channel(p)) => &mut p.listing.list,
+            _ => &mut self.spare_list,
+        }
+    }
+
+    pub fn channel_playlist_search(&mut self) -> &mut TextInput {
+        match self.pages.last_mut().map(|p| &mut p.kind) {
+            Some(PageKind::Channel(p)) => &mut p.listing.search,
+            _ => &mut self.spare_input,
+        }
+    }
+
+    /// How many times the playlists of page `page_id` were listed from
+    /// their start, to address answers by.
+    #[cfg(test)]
+    pub(crate) fn channel_playlists_epoch(&mut self, page_id: u64) -> u64 {
+        self.channel_page(page_id).map_or(0, |p| p.listing.epoch)
+    }
+
     /// Which channels are the user's is known (or no longer): their pages
     /// list all of their playlists, the others' the public ones.
     pub(super) fn mine_changed(&mut self) {
         self.playlists_changed(None);
+    }
+
+    // ---- What anyone signed in does --------------------------------------
+
+    /// Keep the playlist of page `page_id` in the user's watchlist (what
+    /// the site calls following one), or take it out.
+    pub fn toggle_playlist_follow(&mut self, page_id: u64) {
+        if !self.signed_in() {
+            self.ask_to_sign_in("Sign in to keep playlists in your watchlist.");
+            return;
+        }
+        let Some(p) = self.playlist_page(page_id).filter(|p| p.described) else {
+            return;
+        };
+        let follow = !p.playlist.followed;
+        p.set_followed(follow);
+        // (By their ids: the page may have been opened by their keys.)
+        let (channel, id) = (p.playlist.channel_id.clone(), p.playlist.id.clone());
+        self.run(
+            move |api| api.send(calls::follow(&channel, &id, follow)),
+            move |s, result| s.playlist_followed(page_id, follow, result.map(|_| ())),
+        );
+    }
+
+    /// The platform was asked to follow the playlist (or to stop): it
+    /// didn't, and the page says what still is.
+    pub(crate) fn playlist_followed(
+        &mut self,
+        page_id: u64,
+        follow: bool,
+        result: api::Result<()>,
+    ) {
+        let Err(e) = result else {
+            return;
+        };
+        if let Some(p) = self.playlist_page(page_id)
+            && p.playlist.followed == follow
+        {
+            p.set_followed(!follow);
+        }
+        self.toast(e.message, ToastKind::Error);
     }
 
     // ---- What its owner does ---------------------------------------------
@@ -473,43 +905,135 @@ impl State {
         }
     }
 
+    /// Ask what to call the playlist, in each language it has a name in:
+    /// the platform says which those are.
     pub fn open_rename_playlist(&mut self, page_id: u64) {
-        let Some(name) = self.playlist_page(page_id).map(|p| p.playlist.name.clone()) else {
-            return;
-        };
-        self.playlist_ui.name.set_text(name);
-        self.open_dialog(PlaylistDialog::Rename { page_id });
-    }
-
-    /// Give the playlist the name the dialog holds: in the language the
-    /// name shown is in, its names in the others kept.
-    pub fn rename_playlist(&mut self, page_id: u64) {
-        let new = self.playlist_ui.name.text().trim().to_owned();
         let Some(p) = self.playlist_page(page_id) else {
             return;
         };
-        let (id, text_id, current) = (
-            p.playlist.id.clone(),
-            p.playlist.name_text.clone(),
-            p.playlist.name.clone(),
-        );
-        if new.is_empty() || self.playlist_ui.busy {
+        let (name, text_id) = (p.playlist.name.clone(), p.playlist.name_text.clone());
+        let ui = &mut self.playlist_ui;
+        ui.name.set_text(name);
+        ui.language.set_selected(Some(0));
+        (ui.held, ui.shown) = (0, 0);
+        // One that says nothing of its name's languages has the one name.
+        ui.names = match text_id.is_empty() {
+            true => Loadable::Ready(Vec::new()),
+            false => Loadable::Loading,
+        };
+        self.open_dialog(PlaylistDialog::Rename { page_id });
+        if text_id.is_empty() {
             return;
         }
-        if new == current {
-            self.playlist_ui.dialog = None;
+        let opened = self.playlist_ui.opened;
+        self.run(
+            move |api| api.text_values(&text_id),
+            move |s, names| s.playlist_names_loaded(opened, names),
+        );
+    }
+
+    /// The playlist's names arrived: the field holds the one the page
+    /// shows, and the others are a choice away.
+    pub(crate) fn playlist_names_loaded(
+        &mut self,
+        opened: u64,
+        names: api::Result<Map<String, Value>>,
+    ) {
+        let ui = &mut self.playlist_ui;
+        if ui.opened != opened || !matches!(ui.dialog, Some(PlaylistDialog::Rename { .. })) {
+            return;
+        }
+        let names = match names {
+            Ok(names) => names,
+            Err(e) => {
+                ui.names = Loadable::Failed(e.message);
+                return;
+            }
+        };
+        let names: Vec<(String, String)> = names
+            .into_iter()
+            .filter_map(|(language, name)| Some((language, name.as_str()?.to_owned())))
+            .collect();
+        // The language of the name shown, or where none is it, the first.
+        let shown = names.iter().position(|(_, name)| name == ui.name.text());
+        ui.shown = shown.unwrap_or(0);
+        ui.held = ui.shown;
+        ui.language.set_selected(Some(ui.held));
+        if let Some((_, name)) = names.get(ui.held) {
+            ui.name.set_text(name.clone());
+        }
+        ui.names = Loadable::Ready(names);
+    }
+
+    /// Keep what the name field holds as the name in the language it is
+    /// in.
+    fn hold_name(&mut self) {
+        let ui = &mut self.playlist_ui;
+        let name = ui.name.text().trim().to_owned();
+        if let Some(names) = ui.names.ready_mut()
+            && let Some(held) = names.get_mut(ui.held)
+        {
+            held.1 = name;
+        }
+    }
+
+    /// The rename dialog's language menu chose: the field shows the name
+    /// in that one.
+    pub fn playlist_language_chosen(&mut self) {
+        self.hold_name();
+        let ui = &mut self.playlist_ui;
+        let Some(names) = ui.names.ready() else {
+            return;
+        };
+        ui.held = ui
+            .language
+            .selected()
+            .unwrap_or(0)
+            .min(names.len().saturating_sub(1));
+        if let Some((_, name)) = names.get(ui.held) {
+            ui.name.set_text(name.clone());
+        }
+    }
+
+    /// The names the rename dialog holds, by language as the platform
+    /// takes them (all at once), and the one the page will show, itself
+    /// named `current` so far. `None` while there is nothing to send: the
+    /// names not there yet, or one of them empty (none is taken away).
+    fn names_held(&self, current: &str) -> Option<(Map<String, Value>, String)> {
+        let ui = &self.playlist_ui;
+        let names = ui.names.ready()?;
+        let field = ui.name.text().trim().to_owned();
+        if field.is_empty() || names.iter().any(|(_, name)| name.is_empty()) {
+            return None;
+        }
+        // One whose languages nothing says: the name is its only one.
+        if names.is_empty() {
+            return Some((calls::renamed(Map::new(), current, &field), field));
+        }
+        let shown = names.get(ui.shown).map_or(field, |(_, name)| name.clone());
+        let names = names
+            .iter()
+            .map(|(language, name)| (language.clone(), Value::String(name.clone())))
+            .collect();
+        Some((names, shown))
+    }
+
+    /// Give the playlist the names the dialog holds.
+    pub fn rename_playlist(&mut self, page_id: u64) {
+        self.hold_name();
+        let Some(p) = self.playlist_page(page_id) else {
+            return;
+        };
+        let (id, current) = (p.playlist.id.clone(), p.playlist.name.clone());
+        let Some((names, name)) = self.names_held(&current) else {
+            return;
+        };
+        if self.playlist_ui.busy {
             return;
         }
         self.playlist_ui.busy = true;
-        let name = new.clone();
         self.run(
-            move |api| {
-                let names = match text_id.is_empty() {
-                    true => Default::default(),
-                    false => api.text_values(&text_id)?,
-                };
-                api.send(calls::rename(&id, calls::renamed(names, &current, &new)))
-            },
+            move |api| api.send(calls::rename(&id, names)),
             move |s, result| s.playlist_renamed(page_id, name, result.map(|_| ())),
         );
     }
@@ -595,6 +1119,51 @@ impl State {
         if let Some(place) = place {
             let to = (place as i64 + 1 + by).max(1) as u64;
             self.move_playlist_item(page_id, item_id, to);
+        }
+    }
+
+    /// Ask which place to give an item of a playlist.
+    pub fn ask_move_playlist_item(&mut self, page_id: u64, item_id: &str) {
+        let item = self
+            .playlist_of(page_id)
+            .and_then(|p| p.items.ready())
+            .and_then(|items| items.iter().find(|i| i.id == item_id))
+            .map(|item| (item.name().to_owned(), item.index));
+        if let Some((name, index)) = item {
+            self.playlist_ui.position.set_text(index.to_string());
+            self.open_dialog(PlaylistDialog::Move {
+                page_id,
+                item_id: item_id.to_owned(),
+                name,
+            });
+        }
+    }
+
+    /// The place the move dialog's field names, when it is one the
+    /// playlist of page `page_id` has: from 1 to the number of its videos.
+    pub fn move_target(&self, page_id: u64) -> Option<u64> {
+        let items = self.playlist_of(page_id)?.items.ready()?.len() as u64;
+        let typed = self.playlist_ui.position.text().trim();
+        let place: u64 = typed.parse().ok()?;
+        (typed.bytes().all(|b| b.is_ascii_digit()) && (1..=items).contains(&place)).then_some(place)
+    }
+
+    /// Give the dialog's item the place its field names, and show it
+    /// there.
+    pub fn move_to_position(&mut self) {
+        let Some(PlaylistDialog::Move {
+            page_id, item_id, ..
+        }) = self.playlist_ui.dialog.clone()
+        else {
+            return;
+        };
+        let Some(to) = self.move_target(page_id) else {
+            return;
+        };
+        self.playlist_ui.dialog = None;
+        self.move_playlist_item(page_id, &item_id, to);
+        if let Some(p) = self.playlist_page(page_id) {
+            p.list.scroll_to_row(to as usize - 1, ScrollAlign::Nearest);
         }
     }
 
@@ -773,27 +1342,40 @@ impl State {
         self.playlist_ui.find.set_text("");
         self.playlist_ui.replace.set_text("");
         self.playlist_ui.ignore_case = false;
+        // A regular expression unless told otherwise, as on the site.
+        self.playlist_ui.regex = true;
         self.open_dialog(PlaylistDialog::BulkRename { page_id });
+    }
+
+    /// How the dialog's find and replace changes a title, when it holds
+    /// something to find.
+    fn bulk_rename(&self) -> Result<Option<Rename>, String> {
+        let ui = &self.playlist_ui;
+        Rename::new(ui.find.text(), ui.replace.text(), ui.ignore_case, ui.regex)
+    }
+
+    /// Why the dialog's find and replace can't be done: what is to find
+    /// isn't a regular expression.
+    pub fn bulk_rename_error(&self) -> Option<String> {
+        self.bulk_rename().err()
     }
 
     /// The titles of the playlist's videos that the dialog's find and
     /// replace would change.
     pub fn bulk_renames(&self, page_id: u64) -> Vec<Retitle> {
-        let ui = &self.playlist_ui;
-        let (find, with) = (ui.find.text(), ui.replace.text());
         let Some(page) = self.playlist_of(page_id) else {
             return Vec::new();
         };
-        if find.is_empty() {
+        let Ok(Some(rename)) = self.bulk_rename() else {
             return Vec::new();
-        }
+        };
         let items = page.items.ready().map_or(&[][..], Vec::as_slice);
         items
             .iter()
             .filter(|item| !item.media.id.is_empty())
             .filter_map(|item| {
                 let media = &item.media;
-                let new = replace_all(&media.name, find, with, ui.ignore_case);
+                let new = rename.apply(&media.name);
                 (new != media.name).then(|| Retitle {
                     channel_id: match media.channel_id.is_empty() {
                         true => page.playlist.channel_id.clone(),
@@ -974,14 +1556,10 @@ impl State {
             media.key.clone(),
             Loadable::Ready(media.clone()),
         );
-        page.queue = Some(Queue {
-            channel,
-            playlist: p.playlist.clone(),
-            channel_name: p.channel_name.clone(),
-            items: Loadable::Ready(items.clone()),
-            at: Some(at),
-            want: None,
-        });
+        let mut queue = Queue::new(channel, p.playlist.clone(), p.channel_name.clone());
+        queue.items = Loadable::Ready(items.clone());
+        queue.play(at);
+        page.queue = Some(queue);
         let id = self.push(PageKind::Media(page));
         self.load_media(id);
         self.play(id, false);
@@ -1003,19 +1581,15 @@ impl State {
     pub fn open_playlist_item_at(&mut self, channel: String, playlist: String, position: String) {
         // Which media it is the playlist will say.
         let mut page = MediaPage::new(channel.clone(), String::new(), Loadable::Loading);
-        page.queue = Some(Queue {
-            channel_name: channel.clone(),
-            playlist: Playlist {
-                id: playlist.clone(),
-                channel_id: channel.clone(),
-                key: playlist,
-                ..Playlist::default()
-            },
-            channel,
-            items: Loadable::Loading,
-            at: None,
-            want: Some(position),
-        });
+        let named = Playlist {
+            id: playlist.clone(),
+            channel_id: channel.clone(),
+            key: playlist,
+            ..Playlist::default()
+        };
+        let mut queue = Queue::new(channel.clone(), named, channel);
+        queue.want = Some(position);
+        page.queue = Some(queue);
         let id = self.push(PageKind::Media(page));
         self.load_queue(id);
     }
@@ -1107,10 +1681,9 @@ impl State {
             Loadable::Ready(media),
         );
         // (The video that played closes with its page.)
-        next.queue = p.queue.take().map(|queue| Queue {
-            at: Some(at),
-            want: None,
-            ..queue
+        next.queue = p.queue.take().map(|mut queue| {
+            queue.play(at);
+            queue
         });
         let id = self.next_id;
         self.next_id += 1;
@@ -1131,6 +1704,17 @@ impl State {
             .and_then(|queue| queue.neighbour(forward));
         if let Some(to) = to {
             self.show_queue_item(page_id, to);
+        }
+    }
+
+    /// The list of the playlist the media page showing plays through, for
+    /// its widget.
+    pub fn queue_list(&mut self) -> &mut ListState {
+        match self.pages.last_mut().map(|p| &mut p.kind) {
+            Some(PageKind::Media(MediaPage {
+                queue: Some(queue), ..
+            })) => &mut queue.list,
+            _ => &mut self.spare_list,
         }
     }
 
@@ -1162,6 +1746,7 @@ impl State {
 mod tests {
     use super::*;
     use crate::images::Images;
+    use klbfw::json;
 
     fn state() -> State {
         State::new(Images::new(0))
@@ -1288,6 +1873,8 @@ mod tests {
         let id = open(&mut s);
         s.open_bulk_rename(id);
         assert!(s.bulk_renames(id).is_empty());
+        // As it is written, not as a regular expression would read it.
+        s.playlist_ui.regex = false;
         s.playlist_ui.find.set_text(" [hd]");
         assert!(s.bulk_renames(id).is_empty());
         s.playlist_ui.ignore_case = true;
@@ -1366,12 +1953,39 @@ mod tests {
         let id = open(&mut s);
         s.open_rename_playlist(id);
         assert_eq!(s.playlist_ui.name.text(), "A Series");
-        // The same name is nothing to ask for.
+        // Its names in every language are on their way: nothing to send.
+        assert_eq!(s.playlist_ui.names, Loadable::Loading);
         s.rename_playlist(id);
-        assert_eq!(s.playlist_ui.dialog, None);
+        assert!(!s.playlist_ui.busy);
+        let opened = s.playlist_dialog_opened();
+        let names = json!({"en-US": "A Series", "ja-JP": "シリーズ"});
+        let names = names.as_object().unwrap().clone();
+        // For a dialog closed since.
+        s.playlist_names_loaded(opened - 1, Ok(names.clone()));
+        assert_eq!(s.playlist_ui.names, Loadable::Loading);
+        s.playlist_names_loaded(opened, Ok(names));
+        assert_eq!(s.playlist_ui.language.selected(), Some(0));
 
-        s.open_rename_playlist(id);
+        // Its name in the other language, then in the one the page shows.
+        s.playlist_ui.language.set_selected(Some(1));
+        s.playlist_language_chosen();
+        assert_eq!(s.playlist_ui.name.text(), "シリーズ");
+        s.playlist_ui.name.set_text(" 新 ");
+        s.playlist_ui.language.set_selected(Some(0));
+        s.playlist_language_chosen();
+        assert_eq!(s.playlist_ui.name.text(), "A Series");
+        // None is taken away.
+        s.playlist_ui.name.set_text(" ");
+        s.rename_playlist(id);
+        assert!(!s.playlist_ui.busy);
         s.playlist_ui.name.set_text("Another");
+        s.hold_name();
+        let (sent, shown) = s.names_held("A Series").expect("names to send");
+        assert_eq!(
+            Value::Object(sent),
+            json!({"en-US": "Another", "ja-JP": "新"})
+        );
+        assert_eq!(shown, "Another");
         s.rename_playlist(id);
         assert!(s.playlist_ui.busy);
         s.playlist_renamed(id, "Another".into(), Ok(()));
@@ -1389,6 +2003,263 @@ mod tests {
         // What the platform says wins.
         s.playlist_described(id, Ok(playlist()), Err(api::Error::new("")));
         assert_eq!(s.playlist_of(id).unwrap().visibility.selected(), Some(1));
+    }
+
+    #[test]
+    fn a_name_shown_in_a_language_of_its_own_is_the_one_renamed() {
+        let mut s = state();
+        let id = open(&mut s);
+        if let Some(p) = s.playlist_page(id) {
+            p.playlist.name = "シリーズ".into();
+        }
+        s.open_rename_playlist(id);
+        let opened = s.playlist_dialog_opened();
+        let names = json!({"en-US": "A Series", "ja-JP": "シリーズ"});
+        s.playlist_names_loaded(opened, Ok(names.as_object().unwrap().clone()));
+        assert_eq!(s.playlist_ui.language.selected(), Some(1));
+        s.playlist_ui.name.set_text("新");
+        s.hold_name();
+        let (sent, shown) = s.names_held("シリーズ").unwrap();
+        assert_eq!(
+            Value::Object(sent),
+            json!({"en-US": "A Series", "ja-JP": "新"})
+        );
+        assert_eq!(shown, "新");
+
+        // The names that don't come are said, and nothing is sent.
+        s.open_rename_playlist(id);
+        let opened = s.playlist_dialog_opened();
+        s.playlist_names_loaded(opened, Err(api::Error::new("No network")));
+        assert_eq!(s.playlist_ui.names, Loadable::Failed("No network".into()));
+        s.rename_playlist(id);
+        assert!(!s.playlist_ui.busy);
+
+        // One that says nothing of its languages has the one name.
+        if let Some(p) = s.playlist_page(id) {
+            p.playlist.name_text.clear();
+        }
+        s.open_rename_playlist(id);
+        s.playlist_ui.name.set_text("Evenings");
+        let (sent, _) = s.names_held("シリーズ").unwrap();
+        assert_eq!(Value::Object(sent), json!({"en-US": "Evenings"}));
+    }
+
+    #[test]
+    fn a_regular_expression_renames_with_what_its_groups_caught() {
+        let mut s = state();
+        let id = open(&mut s);
+        s.open_bulk_rename(id);
+        assert!(s.playlist_ui.regex);
+        s.playlist_ui.find.set_text(r"^(\w+) - (\d+) \[HD\]$");
+        s.playlist_ui.replace.set_text("$2. $1");
+        let titles = s.bulk_renames(id);
+        assert_eq!(titles.len(), 4);
+        assert_eq!(titles[2].new, "03. Series");
+        assert_eq!(s.bulk_rename_error(), None);
+
+        // Half written, it says what is wrong with it and changes nothing.
+        s.playlist_ui.find.set_text(r"(\d+");
+        assert!(s.bulk_renames(id).is_empty());
+        assert_eq!(
+            s.bulk_rename_error().as_deref(),
+            Some("This isn't a regular expression the app reads: unclosed group.")
+        );
+        s.apply_bulk_rename(id);
+        assert!(!s.playlist_ui.busy);
+        // What JavaScript reads and this doesn't.
+        s.playlist_ui.find.set_text(r"\d+(?= \[)");
+        let error = s.bulk_rename_error().expect("no look-ahead");
+        assert!(error.contains("look-around"), "{error}");
+        s.playlist_ui.find.set_text(r"(\d)\1");
+        let error = s.bulk_rename_error().expect("no back-reference");
+        assert!(error.contains("backreferences"), "{error}");
+
+        // The same text as it is written finds nothing: no title holds it.
+        s.playlist_ui.regex = false;
+        s.playlist_ui.find.set_text(r"\d+");
+        assert_eq!(s.bulk_rename_error(), None);
+        assert!(s.bulk_renames(id).is_empty());
+        s.playlist_ui.regex = true;
+        s.playlist_ui.ignore_case = true;
+        s.playlist_ui.find.set_text("series");
+        s.playlist_ui.replace.set_text("<$&>");
+        assert_eq!(s.bulk_renames(id)[0].new, "<Series> - 01 [HD]");
+    }
+
+    /// What JavaScript's `replace` makes of its second argument.
+    #[test]
+    fn a_replacement_is_read_as_the_site_reads_it() {
+        let renamed = |find: &str, with: &str, title: &str| {
+            let rename = Rename::new(find, with, false, true).unwrap().unwrap();
+            rename.apply(title)
+        };
+        assert_eq!(renamed(r"(\d+)x(\d+)", "S$1E$2", "Show 1x02"), "Show S1E02");
+        // A group there isn't stands for itself, as does a lone dollar.
+        assert_eq!(renamed(r"(a)", "$2 $0 $ $1$", "a"), "$2 $0 $ a$");
+        // Two digits name a group where there are that many, else one.
+        assert_eq!(renamed(r"(a)", "$10 $01", "a"), "a0 a");
+        let twelve = "(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)(k)(l)";
+        assert_eq!(renamed(twelve, "$12$1", "abcdefghijkl"), "la");
+        assert_eq!(renamed(r"b", "[$`|$&|$'|$$]", "abc"), "a[a|b|c|$]c");
+        assert_eq!(renamed(r"(?<n>\d+)", "#$<n> $<none>.", "ep 7"), "ep #7 .");
+        // Without named groups, that is only text.
+        assert_eq!(renamed(r"\d+", "$<n>", "ep 7"), "ep $<n>");
+        // A group that caught nothing is nothing.
+        assert_eq!(renamed(r"(x)?7", "[$1]", "ep 7"), "ep []");
+        assert_eq!(renamed(r"\/|\.", "-", "a/b.c"), "a-b-c");
+        assert_eq!(renamed(r"x*", "-", "abc"), "-a-b-c-");
+    }
+
+    #[test]
+    fn an_item_is_moved_to_the_place_typed() {
+        let mut s = state();
+        let id = open(&mut s);
+        s.ask_move_playlist_item(id, "chpli-4");
+        assert!(matches!(
+            &s.playlist_ui.dialog,
+            Some(PlaylistDialog::Move { name, .. }) if name == "Series - 04 [HD]"
+        ));
+        assert_eq!(s.playlist_ui.position.text(), "4");
+        // Places the playlist doesn't have, and what isn't one.
+        for typed in ["0", "5", "-1", "+2", "two", "", "1.5"] {
+            s.playlist_ui.position.set_text(typed);
+            assert_eq!(s.move_target(id), None, "{typed:?}");
+            s.move_to_position();
+            assert!(s.playlist_ui.dialog.is_some());
+        }
+        s.playlist_ui.position.set_text(" 1 ");
+        assert_eq!(s.move_target(id), Some(1));
+        s.move_to_position();
+        assert_eq!(s.playlist_ui.dialog, None);
+        let ids: Vec<String> = order(&s, id).into_iter().map(|(i, _)| i).collect();
+        assert_eq!(ids, ["chpli-4", "chpli-1", "chpli-2", "chpli-3"]);
+    }
+
+    #[test]
+    fn following_a_playlist_needs_an_account_and_is_taken_back_when_refused() {
+        let mut s = state();
+        let id = open(&mut s);
+        let followed = |s: &State| {
+            let p = &s.playlist_of(id).unwrap().playlist;
+            (p.followed, p.followers)
+        };
+        s.toggle_playlist_follow(id);
+        assert_eq!(followed(&s), (false, 0));
+        assert_eq!(s.toasts.len(), 1);
+
+        s.account = super::super::Account::SignedIn {
+            user: None,
+            kept: crate::auth::Kept::SessionOnly,
+        };
+        s.toggle_playlist_follow(id);
+        assert_eq!(followed(&s), (true, 1));
+        s.playlist_followed(id, true, Ok(()));
+        assert_eq!(followed(&s), (true, 1));
+        s.toggle_playlist_follow(id);
+        assert_eq!(followed(&s), (false, 0));
+        s.playlist_followed(id, false, Err(api::Error::new("No.")));
+        assert_eq!(followed(&s), (true, 1));
+        assert_eq!(s.toasts.len(), 2);
+    }
+
+    /// The playlists page `id` lists, by their names.
+    fn listed(s: &mut State, id: u64) -> Vec<String> {
+        let page = s.channel_page(id).unwrap();
+        let playlists = page.playlists.as_ref().and_then(Loadable::ready);
+        playlists
+            .map(|list| list.iter().map(|p| p.name.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    fn named(names: &[&str], pages: u32, total: u64) -> api::Result<api::Page<Playlist>> {
+        Ok(api::Page {
+            items: names
+                .iter()
+                .map(|name| Playlist {
+                    name: (*name).into(),
+                    ..playlist()
+                })
+                .collect(),
+            pages,
+            total,
+        })
+    }
+
+    #[test]
+    fn a_channels_playlists_load_a_page_at_a_time_and_are_searched() {
+        let mut s = state();
+        s.open_channel("sample");
+        let id = s.top().id;
+        let channel = Channel {
+            id: "chan-1".into(),
+            key: "sample".into(),
+            ..Channel::default()
+        };
+        s.channel_page(id).unwrap().channel = Loadable::Ready(channel);
+        s.set_channel_tab(id, super::super::ChannelTab::Playlists);
+        let page = s.channel_page(id).unwrap();
+        assert_eq!(page.playlists, Some(Loadable::Loading));
+        assert!(page.listing.loading);
+        let epoch = s.channel_playlists_epoch(id);
+
+        s.channel_playlists_loaded(id, epoch, named(&["A", "B"], 2, 3));
+        assert_eq!(listed(&mut s, id), ["A", "B"]);
+        let list = &s.channel_page(id).unwrap().listing;
+        assert!((list.page, list.total, list.has_more()) == (1, 3, true) && !list.loading);
+        // Scrolled near its end: the next page, asked for once.
+        s.more_channel_playlists(id);
+        s.more_channel_playlists(id);
+        assert!(s.channel_page(id).unwrap().listing.loading);
+        // One that doesn't come is said at the list's end, and asked again.
+        s.channel_playlists_loaded(id, epoch, Err(api::Error::new("No network")));
+        let list = &s.channel_page(id).unwrap().listing;
+        assert_eq!(list.error.as_deref(), Some("No network"));
+        assert_eq!(listed(&mut s, id), ["A", "B"]);
+        s.more_channel_playlists(id);
+        s.channel_playlists_loaded(id, epoch, named(&["C"], 2, 3));
+        assert_eq!(listed(&mut s, id), ["A", "B", "C"]);
+        let list = &s.channel_page(id).unwrap().listing;
+        assert!(!list.has_more() && list.error.is_none());
+        s.more_channel_playlists(id);
+        assert!(!s.channel_page(id).unwrap().listing.loading);
+
+        // Searched: what was listed stays up until what was found comes,
+        // and the answer to what was asked before is dropped.
+        s.channel_page(id).unwrap().listing.search.set_text(" c ");
+        s.search_channel_playlists(id);
+        let list = &s.channel_page(id).unwrap().listing;
+        assert_eq!((list.asked.as_str(), list.page), ("c", 0));
+        assert_eq!(listed(&mut s, id), ["A", "B", "C"]);
+        s.channel_playlists_loaded(id, epoch, named(&["Z"], 1, 1));
+        assert_eq!(listed(&mut s, id), ["A", "B", "C"]);
+        let searched = s.channel_playlists_epoch(id);
+        assert_ne!(searched, epoch);
+        // The same again asks for nothing.
+        s.search_channel_playlists(id);
+        assert_eq!(s.channel_playlists_epoch(id), searched);
+        s.channel_playlists_loaded(id, searched, named(&["C"], 1, 1));
+        assert_eq!(listed(&mut s, id), ["C"]);
+        assert_eq!(s.channel_page(id).unwrap().listing.total, 1);
+
+        s.clear_playlist_search(id);
+        let list = &s.channel_page(id).unwrap().listing;
+        assert!(list.asked.is_empty() && list.search.text().is_empty() && list.loading);
+
+        // The first page failing with nothing to show says so on the page.
+        s.reload();
+        let epoch = s.channel_playlists_epoch(id);
+        s.channel_page(id).unwrap().channel = Loadable::Ready(Channel {
+            id: "chan-1".into(),
+            ..Channel::default()
+        });
+        s.channel_page(id).unwrap().playlists = None;
+        s.set_channel_tab(id, super::super::ChannelTab::Playlists);
+        assert_eq!(s.channel_playlists_epoch(id), epoch + 1);
+        s.channel_playlists_loaded(id, epoch + 1, Err(api::Error::new("No network")));
+        assert_eq!(
+            s.channel_page(id).unwrap().playlists,
+            Some(Loadable::Failed("No network".into()))
+        );
     }
 
     #[test]
@@ -1508,6 +2379,12 @@ mod tests {
         s.playback_changed(id);
         assert_eq!(s.top().id, id);
         assert_eq!(playing(&s).0.key, "key4");
+
+        // The end of the one playing is what takes it to the next.
+        s.show_queue_item(id, 2);
+        let id = s.top().id;
+        s.playback_changed(id);
+        assert_eq!((s.top().id, playing(&s).0.key.as_str()), (id, "key3"));
 
         s.open_queue_playlist(id);
         assert!(matches!(&s.top().kind, PageKind::Playlist(p) if p.playlist.id == "chpls-1"));

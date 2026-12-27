@@ -36,6 +36,9 @@ pub struct FromUrl {
     /// What to call the video; the platform names it when empty.
     pub name: String,
     pub description: String,
+    /// The playlist (its id) of the channel to put the video at the end
+    /// of, once it is there.
+    pub playlist: Option<String>,
 }
 
 /// How far the platform is with fetching an address.
@@ -104,10 +107,12 @@ impl Api {
     /// The file is read as it goes, a part at a time. `sent` hears how many
     /// bytes have arrived so far, after each part. Setting `cancel` stops
     /// the upload before its next part (the one on its way finishes
-    /// first).
+    /// first). With `playlist` (the id of one of the channel's), the
+    /// platform puts the media at the end of it.
     pub fn upload_media(
         &self,
         channel_id: &str,
+        playlist: Option<&str>,
         path: &Path,
         cancel: &AtomicBool,
         sent: impl Fn(u64) + Send + Sync + 'static,
@@ -131,12 +136,15 @@ impl Api {
         let kind = mime_type(&name);
 
         // What the site's uploader says of each file.
-        let params = json!({
+        let mut params = json!({
             "filename": name,
             "size": size,
             "lastModified": modified,
             "type": kind,
         });
+        if let Some(playlist) = playlist {
+            params["Channel_Playlist__"] = json!(playlist);
+        }
         let r = self.post(&format!("Channel/{channel_id}/Media:upload"), params)?;
         let mut info: HashMap<String, Value> = r.apply()?;
         // The platform sends numbers as strings as often as not, and klbfw
@@ -184,14 +192,8 @@ impl Api {
     /// Ask the platform to fetch a video for a channel (its id). The id of
     /// the job that does it, to follow with [`url_job`](Self::url_job).
     pub fn upload_from_url(&self, channel_id: &str, from: &FromUrl) -> Result<String> {
-        let mut params = json!({ "url": from.url });
-        if !from.name.is_empty() {
-            params["Name"] = json!(from.name);
-        }
-        if !from.description.is_empty() {
-            params["Description"] = json!(from.description);
-        }
-        let r = self.post(&format!("Channel/{channel_id}/Media:uploadFromUrl"), params)?;
+        let path = format!("Channel/{channel_id}/Media:uploadFromUrl");
+        let r = self.post(&path, from_url_params(from))?;
         r.data
             .as_ref()
             .and_then(|d| optional(d, "ExecJob__"))
@@ -208,6 +210,21 @@ impl Api {
             .map(job)
             .ok_or_else(|| Error::new("The platform doesn't know this job."))
     }
+}
+
+/// What asks the platform to fetch an address: what the site sends.
+fn from_url_params(from: &FromUrl) -> Value {
+    let mut params = json!({ "url": from.url });
+    if !from.name.is_empty() {
+        params["Name"] = json!(from.name);
+    }
+    if !from.description.is_empty() {
+        params["Description"] = json!(from.description);
+    }
+    if let Some(playlist) = &from.playlist {
+        params["Channel_Playlist__"] = json!(playlist);
+    }
+    params
 }
 
 fn job(v: &Value) -> Job {
@@ -422,7 +439,7 @@ mod tests {
         let heard = progress.clone();
         let cancel = AtomicBool::new(false);
         let media = api
-            .upload_media("chan-1", &scratch.file(), &cancel, move |sent| {
+            .upload_media("chan-1", None, &scratch.file(), &cancel, move |sent| {
                 heard.lock().unwrap().push(sent)
             })
             .unwrap();
@@ -442,6 +459,7 @@ mod tests {
         assert_eq!(said["size"], 2500);
         assert_eq!(said["type"], "video/mp4");
         assert!(said["lastModified"].as_u64().unwrap() > 1_600_000_000);
+        assert!(said.get("Channel_Playlist__").is_none());
         let parts: Vec<&Seen> = seen.iter().filter(|s| s.method == "PUT").collect();
         let ranges: Vec<_> = parts.iter().map(|p| p.range.as_deref().unwrap()).collect();
         assert_eq!(
@@ -462,7 +480,7 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
         // Cancelled as the first part lands.
-        let result = api.upload_media("chan-1", &scratch.file(), &cancel, move |sent| {
+        let result = api.upload_media("chan-1", None, &scratch.file(), &cancel, move |sent| {
             stop.store(sent > 0, Ordering::Relaxed);
         });
         assert_eq!(result.unwrap_err().message, "Cancelled");
@@ -484,7 +502,7 @@ mod tests {
         file.set_len(WHOLE_LIMIT + 1).unwrap();
         let cancel = AtomicBool::new(false);
         let error = api
-            .upload_media("chan-1", &scratch.file(), &cancel, |_| {})
+            .upload_media("chan-1", None, &scratch.file(), &cancel, |_| {})
             .unwrap_err();
         assert!(error.message.contains("too big"), "{error}");
         assert_eq!(seen.lock().unwrap().len(), 1);
@@ -492,12 +510,51 @@ mod tests {
         // A small one goes in one piece.
         file.set_len(10).unwrap();
         let media = api
-            .upload_media("chan-1", &scratch.file(), &cancel, |_| {})
+            .upload_media("chan-1", None, &scratch.file(), &cancel, |_| {})
             .unwrap();
         assert_eq!(media.key, "new-key");
         let seen = seen.lock().unwrap();
         let whole = seen.iter().find(|s| s.method == "PUT").unwrap();
         assert_eq!((whole.body.len(), &whole.range), (10, &None));
+    }
+
+    /// As the site's uploader does when a playlist is chosen: its id goes
+    /// with what is said of the file.
+    #[test]
+    fn a_file_for_a_playlist_says_which() {
+        let (api, seen) = platform(json!(1000));
+        let scratch = Scratch::new("playlist", 10);
+        let cancel = AtomicBool::new(false);
+        api.upload_media("chan-1", Some("chpls-1"), &scratch.file(), &cancel, |_| {})
+            .unwrap();
+        let seen = seen.lock().unwrap();
+        let said: Value = serde_json::from_slice(&seen[0].body).unwrap();
+        assert_eq!(said["Channel_Playlist__"], "chpls-1");
+        assert_eq!(said["filename"], "clip.mp4");
+    }
+
+    #[test]
+    fn an_address_is_given_as_the_site_gives_it() {
+        let mut from = FromUrl {
+            url: "magnet:?xt=urn:btih:abc".into(),
+            ..FromUrl::default()
+        };
+        assert_eq!(
+            from_url_params(&from),
+            json!({ "url": "magnet:?xt=urn:btih:abc" })
+        );
+        from.name = "A film".into();
+        from.description = "About it.".into();
+        from.playlist = Some("chpls-1".into());
+        assert_eq!(
+            from_url_params(&from),
+            json!({
+                "url": "magnet:?xt=urn:btih:abc",
+                "Name": "A film",
+                "Description": "About it.",
+                "Channel_Playlist__": "chpls-1",
+            })
+        );
     }
 
     #[test]
@@ -506,7 +563,7 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let missing = std::env::temp_dir().join("ffst-no-such-file.mp4");
         let error = api
-            .upload_media("chan-1", &missing, &cancel, |_| {})
+            .upload_media("chan-1", None, &missing, &cancel, |_| {})
             .unwrap_err();
         assert!(
             error
