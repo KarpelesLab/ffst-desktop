@@ -12,17 +12,42 @@ use crate::player::{self, Level, Player, Quality};
 use crate::timeline::{self, Skip};
 
 /// A video opened, and what its media came with.
-pub(super) struct Opened {
-    player: Player,
+pub(crate) struct Opened {
+    pub player: Player,
     /// The media's subtitle tracks, and the fonts they are typeset in.
-    subtitles: Vec<api::Subtitle>,
-    fonts: Vec<String>,
-    /// Which of the tracks the viewer's languages ask for.
-    subtitle: Option<usize>,
-    chapters: Vec<api::manage::Chapter>,
-    sprites: Option<api::Sprites>,
+    pub subtitles: Vec<api::Subtitle>,
+    pub fonts: Vec<String>,
+    /// The languages the viewer watches in: none for nobody.
+    pub languages: Vec<api::ProfileLanguage>,
+    pub chapters: Vec<api::manage::Chapter>,
+    pub sprites: Option<api::Sprites>,
     /// The viewer's playback settings, when they had to be asked for.
-    settings: Option<api::Settings>,
+    pub settings: Option<api::Settings>,
+}
+
+#[cfg(test)]
+impl Opened {
+    /// A video whose media came with nothing.
+    pub fn bare(player: Player) -> Opened {
+        Opened {
+            player,
+            subtitles: Vec::new(),
+            fonts: Vec::new(),
+            languages: Vec::new(),
+            chapters: Vec::new(),
+            sprites: None,
+            settings: None,
+        }
+    }
+}
+
+/// The track the subtitles come back to when they are turned on again:
+/// the one the viewer `picked` here, else the one their languages ask for
+/// (`wanted`), else the first; as its place in the subtitles menu, where
+/// "off" is the first entry.
+fn back_on(picked: Option<usize>, wanted: Option<usize>, tracks: usize) -> usize {
+    let track = picked.or(wanted).filter(|i| *i < tracks).unwrap_or(0);
+    track + 1
 }
 
 /// A subtitle track read, as the video takes it.
@@ -179,12 +204,11 @@ impl State {
                 };
                 let player =
                     Player::open(&watch.stream, start, options).map_err(api::Error::new)?;
-                let subtitle = api::subtitle_for(&languages, player.sound_language(), &files.0);
                 Ok(Opened {
                     player,
                     subtitles: files.0,
                     fonts: files.1,
-                    subtitle,
+                    languages,
                     chapters,
                     sprites,
                     settings,
@@ -194,7 +218,7 @@ impl State {
         );
     }
 
-    fn playback_ready(&mut self, page_id: u64, result: api::Result<Opened>) {
+    pub(crate) fn playback_ready(&mut self, page_id: u64, result: api::Result<Opened>) {
         let showing = self.top().id == page_id;
         let subtitles_off = self.subtitles_off;
         if let Ok(Opened {
@@ -213,7 +237,7 @@ impl State {
                 player,
                 subtitles,
                 fonts,
-                subtitle,
+                languages,
                 chapters,
                 sprites,
                 ..
@@ -227,10 +251,15 @@ impl State {
                 }
                 // Subtitles show unless the viewer turned them off: the
                 // track their languages ask for (see `api::subtitle_for`).
-                let first = subtitle.filter(|_| !subtitles_off).map_or(0, |i| i + 1);
+                let wanted = api::subtitle_for(&languages, player.sound_language(), &subtitles);
+                let first = wanted.filter(|_| !subtitles_off).map_or(0, |i| i + 1);
                 p.subtitle.set_selected(Some(first));
+                p.subtitle_wanted = wanted;
+                p.subtitle_picked = None;
+                p.languages = languages;
                 p.subtitles = subtitles;
                 p.fonts = fonts;
+                p.audio.set_selected(player.sound());
                 p.quality.set_selected(Some(match player.quality() {
                     Quality::Auto => 0,
                     Quality::Fixed(i) => i + 1,
@@ -457,8 +486,53 @@ impl State {
             return;
         };
         let off = matches!(p.subtitle.selected(), Some(0) | None);
+        if let Some(track) = p.subtitle.selected().and_then(|i| i.checked_sub(1)) {
+            p.subtitle_picked = Some(track);
+        }
         self.subtitles_off = off;
         self.show_subtitles(page_id);
+    }
+
+    /// The sound menu of page `page_id` chose: play that sound, and the
+    /// subtitles that go with it, unless the viewer chose theirs or wants
+    /// none.
+    pub fn audio_chosen(&mut self, page_id: u64) {
+        let follow = !self.subtitles_off;
+        let Some(p) = self.media_page(page_id) else {
+            return;
+        };
+        let Some(player) = p.player() else {
+            return;
+        };
+        if let Some(sound) = p.audio.selected() {
+            player.set_sound(sound);
+        }
+        let wanted = api::subtitle_for(&p.languages, player.sound_language(), &p.subtitles);
+        p.subtitle_wanted = wanted;
+        if follow && p.subtitle_picked.is_none() {
+            p.subtitle.set_selected(Some(wanted.map_or(0, |i| i + 1)));
+            self.show_subtitles(page_id);
+        }
+    }
+
+    /// Play the next of the sounds of page `page_id`, the first after the
+    /// last, and say which.
+    pub fn next_audio(&mut self, page_id: u64) {
+        let Some(p) = self.media_page(page_id) else {
+            return;
+        };
+        let Some(player) = p.player() else {
+            return;
+        };
+        let sounds = player.sounds();
+        if sounds.len() < 2 {
+            return;
+        }
+        let next = player.sound().map_or(0, |i| (i + 1) % sounds.len());
+        let said = format!("Audio: {}", sounds[next].label(next));
+        p.audio.set_selected(Some(next));
+        self.audio_chosen(page_id);
+        self.toast(said, ToastKind::Info);
     }
 
     /// Turn the subtitles of page `page_id` off, or on again.
@@ -470,7 +544,7 @@ impl State {
             return;
         }
         let next = match p.subtitle.selected() {
-            Some(0) | None => 1,
+            Some(0) | None => back_on(p.subtitle_picked, p.subtitle_wanted, p.subtitles.len()),
             Some(_) => 0,
         };
         p.subtitle.set_selected(Some(next));
@@ -564,6 +638,10 @@ impl State {
             stipple::video::VideoSound::Silent { reason } => format!("silent ({reason})"),
             other => format!("{other:?}"),
         };
+        let track = match (player.sound(), player.sounds()) {
+            (Some(i), sounds) => format!("{}, {} of {}", sounds[i].label(i), i + 1, sounds.len()),
+            _ => "the picture's own".into(),
+        };
         let subtitles = match p.subtitle.selected() {
             Some(i) if i > 0 => p.subtitles.get(i - 1).map(|t| {
                 let format = match t.format {
@@ -611,6 +689,7 @@ impl State {
             ),
             ("Decoder", video.decoder().to_owned()),
             ("Sound", sound),
+            ("Sound track", track),
             (
                 "Volume",
                 match self.muted {
@@ -658,11 +737,35 @@ impl State {
         }
     }
 
+    /// The sound menu of the media page showing, for its widget.
+    pub fn audio_menu(&mut self) -> &mut Select {
+        match self.pages.last_mut().map(|p| &mut p.kind) {
+            Some(PageKind::Media(p)) => &mut p.audio,
+            _ => &mut self.spare_select,
+        }
+    }
+
     /// The quality menu of the media page showing, for its widget.
     pub fn quality_menu(&mut self) -> &mut Select {
         match self.pages.last_mut().map(|p| &mut p.kind) {
             Some(PageKind::Media(p)) => &mut p.quality,
             _ => &mut self.spare_select,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subtitles_come_back_to_the_viewers_track() {
+        // What they picked here, before what their languages ask for.
+        assert_eq!(back_on(Some(2), Some(1), 3), 3);
+        assert_eq!(back_on(None, Some(1), 3), 2);
+        // Neither: the first.
+        assert_eq!(back_on(None, None, 3), 1);
+        // (A track the media no longer has.)
+        assert_eq!(back_on(Some(5), None, 3), 1);
     }
 }

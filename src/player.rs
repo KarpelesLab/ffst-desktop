@@ -26,7 +26,7 @@ use stipple::video::{
     StreamOptions, StreamTrack, Video, VideoError, VideoFeed, VideoOptions, VideoStatus,
 };
 
-use crate::hls::{self, Master, Playlist, Variant};
+use crate::hls::{self, Master, Playlist, Sound, Variant};
 
 /// How far ahead of the position segments are fetched.
 const AHEAD: Duration = Duration::from_secs(15);
@@ -131,10 +131,10 @@ pub struct Options {
 pub struct Player {
     pub video: Video,
     shared: Arc<Shared>,
-    /// The picture's thread, to ask for another rendition through.
+    /// The picture's thread and the sound's, to ask for another rendition
+    /// through.
     picture: Sender<Job>,
-    /// The language the sound playing says it is in.
-    sound_language: Option<String>,
+    sound: Sender<Job>,
     /// Stops the watching thread when dropped.
     stop: Option<Sender<()>>,
     watcher: Option<JoinHandle<()>>,
@@ -151,8 +151,10 @@ struct Shared {
     feed: VideoFeed,
     /// The renditions, smallest first.
     variants: Vec<Variant>,
-    /// The sound's playlist, when the sound is apart.
-    sound: Option<String>,
+    /// The sounds there are to choose from, when the sound is apart (none
+    /// when it isn't), and which of them plays.
+    sounds: Vec<Sound>,
+    sound: AtomicUsize,
     quality: Mutex<Quality>,
     /// The height of the box the picture shows in, in pixels.
     box_height: AtomicU32,
@@ -368,7 +370,7 @@ impl Shared {
     /// stream.
     fn finish(&self, track: StreamTrack) {
         self.finished[slot(track)].store(true, Ordering::Relaxed);
-        let sound_done = self.sound.is_none() || self.finished[1].load(Ordering::Relaxed);
+        let sound_done = self.sounds.is_empty() || self.finished[1].load(Ordering::Relaxed);
         if self.finished[0].load(Ordering::Relaxed) && sound_done {
             self.feed.end();
         }
@@ -466,7 +468,10 @@ fn feed_at(
     loop {
         // The rendition, and its playlist.
         let (variant, url) = match track {
-            StreamTrack::Audio => (usize::MAX, shared.sound.clone().ok_or("no sound")?),
+            StreamTrack::Audio => {
+                let sound = shared.sounds.get(shared.sound.load(Ordering::Relaxed));
+                (usize::MAX, sound.ok_or("no sound")?.url.clone())
+            }
             _ => {
                 let i = shared
                     .choose()
@@ -619,12 +624,22 @@ impl Player {
     /// at `start`. This fetches the playlists: call it off the UI thread.
     pub fn open(url: &str, start: Duration, options: Options) -> Result<Player, String> {
         let master: Master = hls::master(&get_text(url)?, url)?;
-        let sound = master
-            .variants
-            .first()
-            .and_then(|v| master.sound_in(v, &options.languages));
-        let sound_language = sound.and_then(|s| s.language.clone());
-        let sound = sound.map(|s| s.url.clone());
+        Player::start(master, start, options)
+    }
+
+    /// [`open`](Self::open), the stream's playlist already read.
+    fn start(master: Master, start: Duration, options: Options) -> Result<Player, String> {
+        // The sounds that go with the picture, and which the viewer's
+        // languages ask for.
+        let (sounds, sound) = match master.variants.first() {
+            Some(variant) => {
+                let wanted = master.sound_in(variant, &options.languages);
+                let sounds = master.sounds_of(variant);
+                let sound = sounds.iter().position(|s| Some(*s) == wanted);
+                (sounds.into_iter().cloned().collect(), sound.unwrap_or(0))
+            }
+            None => (Vec::new(), 0),
+        };
         let variants = sorted(master.variants);
         let unusable = vec![false; variants.len()];
         let quality = match (options.quality, options.level) {
@@ -648,7 +663,7 @@ impl Player {
         let (video, feed) = Video::open_stream(
             StreamOptions::new()
                 .duration(length)
-                .separate_audio(sound.is_some())
+                .separate_audio(!sounds.is_empty())
                 .ahead(AHEAD),
             VideoOptions::new().muted(options.muted),
         )
@@ -662,7 +677,8 @@ impl Player {
                 Arc::new(list),
             )])),
             variants,
-            sound,
+            sounds,
+            sound: AtomicUsize::new(sound),
             quality: Mutex::new(quality),
             box_height: AtomicU32::new(options.box_height.max(1)),
             speed: options.speed,
@@ -679,7 +695,7 @@ impl Player {
 
         let (video_jobs, video_asked) = mpsc::channel();
         let (sound_jobs, sound_asked) = mpsc::channel();
-        let picture = video_jobs.clone();
+        let (picture, sound) = (video_jobs.clone(), sound_jobs.clone());
         let jobs = [video_jobs, sound_jobs];
         for (track, asked) in [
             (StreamTrack::Video, video_asked),
@@ -699,7 +715,7 @@ impl Player {
             video.seek(start);
         }
         let _ = jobs[0].send(Job::Need(start));
-        if shared.sound.is_some() {
+        if !shared.sounds.is_empty() {
             let _ = jobs[1].send(Job::Need(start));
         }
         listen(&feed, &jobs);
@@ -713,16 +729,42 @@ impl Player {
             video,
             shared,
             picture,
-            sound_language,
+            sound,
             stop: Some(stop),
             watcher: Some(watcher),
         })
     }
 
+    /// The sounds there are to choose from, in the stream's order: none
+    /// when the sound comes with the picture.
+    pub fn sounds(&self) -> &[Sound] {
+        &self.shared.sounds
+    }
+
+    /// Which of [`sounds`](Self::sounds) plays.
+    pub fn sound(&self) -> Option<usize> {
+        Some(self.shared.sound.load(Ordering::Relaxed)).filter(|i| *i < self.shared.sounds.len())
+    }
+
     /// The language of the sound playing, where the stream says: `en`,
     /// `eng`.
     pub fn sound_language(&self) -> Option<&str> {
-        self.sound_language.as_deref()
+        self.sounds().get(self.sound()?)?.language.as_deref()
+    }
+
+    /// Play another of [`sounds`](Self::sounds), from the next segment on
+    /// (a few seconds): what is already fetched ahead is fetched again in
+    /// it, as for another quality.
+    pub fn set_sound(&self, index: usize) {
+        if index >= self.shared.sounds.len()
+            || self.shared.sound.swap(index, Ordering::Relaxed) == index
+        {
+            return;
+        }
+        let _ = self.sound.send(Job::Refill {
+            from: self.video.position(),
+            until: self.video.buffered(),
+        });
     }
 
     /// The renditions' names, smallest first, as [`Quality::Fixed`] counts
@@ -785,6 +827,11 @@ impl Player {
     /// A player nothing feeds: a video `length` long that waits for its
     /// first segment for ever, for the tests of what is drawn around one.
     pub fn idle(length: Duration) -> Player {
+        Player::idle_with(length, Vec::new())
+    }
+
+    /// [`idle`](Self::idle), with `sounds` to choose from.
+    pub fn idle_with(length: Duration, sounds: Vec<Sound>) -> Player {
         let (video, feed) = Video::open_stream(
             // (With the sound apart, the sound card would be opened.)
             StreamOptions::new().duration(length),
@@ -794,7 +841,8 @@ impl Player {
         let shared = Arc::new(Shared {
             feed,
             variants: Vec::new(),
-            sound: None,
+            sounds,
+            sound: AtomicUsize::new(0),
             quality: Mutex::new(Quality::Auto),
             box_height: AtomicU32::new(1),
             speed: Arc::new(AtomicU64::new(0)),
@@ -809,13 +857,14 @@ impl Player {
             stopped: AtomicBool::new(false),
             notify: Box::new(|| {}),
         });
-        // (Nobody hears what is asked through it.)
+        // (Nobody hears what is asked through them.)
         let (picture, _) = mpsc::channel();
+        let (sound, _) = mpsc::channel();
         Player {
             video,
             shared,
             picture,
-            sound_language: None,
+            sound,
             stop: None,
             watcher: None,
         }
@@ -991,8 +1040,18 @@ mod live {
         });
         let reports = Arc::new(Mutex::new(Vec::new()));
         let seen = reports.clone();
-        let player = Player::open(
-            &url,
+        // A second sound to switch to: the first again at another
+        // address, as if it were in another language.
+        let mut master = hls::master(&get_text(&url).unwrap(), &url).unwrap();
+        if let Some(first) = master.sounds.first().cloned() {
+            master.sounds.push(Sound {
+                url: format!("{}?again", first.url),
+                language: Some("en".into()),
+                ..first
+            });
+        }
+        let player = Player::start(
+            master,
             Duration::ZERO,
             Options {
                 quality: Quality::Auto,
@@ -1022,6 +1081,23 @@ mod live {
         wait("two seconds played", &player, || {
             video.position() >= Duration::from_secs(2)
         });
+
+        // The other sound, from the next segment on: its playlist is
+        // read, and what was fetched ahead is fetched again from it.
+        if player.sounds().len() > 1 {
+            let other = player.sounds()[1].url.clone();
+            assert_eq!(player.sound(), Some(0));
+            player.set_sound(1);
+            assert_eq!(player.sound_language(), Some("en"));
+            wait("the other sound's playlist", &player, || {
+                lock(&player.shared.playlists).contains_key(&other)
+            });
+            let at = video.position();
+            wait("ten seconds played into the other sound", &player, || {
+                video.position() >= at + Duration::from_secs(10)
+            });
+            println!("  sound: {:?}", video.sound());
+        }
 
         // Where nothing was fetched.
         let target = length.mul_f64(0.6);

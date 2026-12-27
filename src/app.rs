@@ -29,6 +29,8 @@ pub mod manage;
 pub(crate) mod upload;
 pub use upload::{FileState, Item, Uploads, UrlStage};
 mod playback;
+#[cfg(test)]
+pub(crate) use playback::Opened;
 mod playlists;
 
 pub use playlists::{PlaylistDialog, PlaylistUi, Queue};
@@ -168,6 +170,16 @@ pub struct MediaPage {
     pub fonts: Vec<String>,
     /// The subtitles menu: "Off", then the tracks.
     pub subtitle: Select,
+    /// The languages the viewer watches in (none for nobody), and which
+    /// of the tracks they ask for over the sound playing: what turning
+    /// the subtitles on again comes back to.
+    languages: Vec<api::ProfileLanguage>,
+    subtitle_wanted: Option<usize>,
+    /// The track the viewer last chose here, if they chose: theirs comes
+    /// before their languages'.
+    subtitle_picked: Option<usize>,
+    /// The sound menu: the player's sounds, where it has several.
+    pub audio: Select,
     /// Counts the choices, so a track that arrives after another was
     /// chosen isn't shown.
     subtitle_choices: u64,
@@ -208,6 +220,10 @@ impl MediaPage {
             subtitles: Vec::new(),
             fonts: Vec::new(),
             subtitle: Select::new(Some(0)),
+            languages: Vec::new(),
+            subtitle_wanted: None,
+            subtitle_picked: None,
+            audio: Select::new(None),
             subtitle_choices: 0,
             chapters: Vec::new(),
             sprites: None,

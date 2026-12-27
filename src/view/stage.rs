@@ -161,6 +161,7 @@ pub fn stage(
                 KeyInput::Text(t) if t == "m" => s.toggle_mute(),
                 KeyInput::Text(t) if t == "f" => s.toggle_fullscreen(),
                 KeyInput::Text(t) if t == "c" => s.toggle_subtitles(page_id),
+                KeyInput::Text(t) if t == "a" => s.next_audio(page_id),
                 KeyInput::Escape => s.set_fullscreen(false),
                 KeyInput::Left => s.seek_by(page_id, -5.0),
                 KeyInput::Right => s.seek_by(page_id, 5.0),
@@ -353,6 +354,20 @@ fn controls(
     .on_change(cx, move |s: &mut State| s.quality_chosen(page_id))
     .width(176.0);
 
+    // Only where the stream has several.
+    let sounds = player.sounds();
+    let audio = (sounds.len() > 1).then(|| {
+        let choices: Vec<String> = sounds
+            .iter()
+            .enumerate()
+            .map(|(place, sound)| sound.label(place))
+            .collect();
+        select(cx, &choices, &page.audio, |s: &mut State| s.audio_menu())
+            .on_change(cx, move |s: &mut State| s.audio_chosen(page_id))
+            .width(150.0)
+            .a11y_label("Audio")
+    });
+
     // Only where the media has some.
     let subtitles = (!page.subtitles.is_empty()).then(|| {
         let choices: Vec<String> = std::iter::once("Subtitles off".to_owned())
@@ -376,6 +391,7 @@ fn controls(
     let mut parts = vec![play, time];
     parts.extend(chapter);
     parts.extend([spacer(), sound, volume]);
+    parts.extend(audio);
     parts.extend(subtitles);
     parts.extend([quality, screen]);
     let buttons = row(parts)

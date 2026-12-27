@@ -68,6 +68,22 @@ pub struct Sound {
     pub default: bool,
 }
 
+impl Sound {
+    /// What its menu entry says, as the site's does: its name (or its
+    /// place among the stream's, `place` counting from 0) and its
+    /// language.
+    pub fn label(&self, place: usize) -> String {
+        let name = match self.name.trim() {
+            "" => format!("Audio {}", place + 1),
+            name => name.to_owned(),
+        };
+        match self.language.as_deref().map(str::trim) {
+            Some(language) if !language.is_empty() => format!("{name} ({language})"),
+            _ => name,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Master {
     pub variants: Vec<Variant>,
@@ -87,6 +103,16 @@ impl Master {
                 .find(|s| s.default)
                 .unwrap_or(first),
         )
+    }
+
+    /// The sounds there are to choose from with `variant`: its group's,
+    /// in the playlist's order.
+    pub fn sounds_of(&self, variant: &Variant) -> Vec<&Sound> {
+        let group = variant.audio.as_deref();
+        self.sounds
+            .iter()
+            .filter(|s| Some(s.group.as_str()) == group)
+            .collect()
     }
 
     /// The sound that goes with `variant` for someone who listens in

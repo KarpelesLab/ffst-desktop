@@ -8,7 +8,7 @@
 use stipple::prelude::*;
 
 use crate::api::{Channel, Comment, Media, Page as ApiPage, Playlist, User};
-use crate::app::{Account, ChannelTab, Loadable, PageKind, Playback, State};
+use crate::app::{Account, ChannelTab, Loadable, Opened, PageKind, Playback, State};
 use crate::auth::Kept;
 use crate::images::Images;
 
@@ -1973,10 +1973,10 @@ fn playing_app(seconds: u64) -> (App<State>, u64) {
     let mut app = app();
     app.state_mut().open_media(media(1));
     let id = app.state().top().id;
-    if let Some(PageKind::Media(page)) = app.state_mut().pages.last_mut().map(|p| &mut p.kind) {
-        let player = crate::player::Player::idle(Duration::from_secs(seconds));
-        page.playback = Playback::Playing(player);
-    }
+    let player = crate::player::Player::idle(Duration::from_secs(seconds));
+    app.state_mut().playback_ready(id, Ok(Opened::bare(player)));
+    // (It starts by itself, as it does for a page that shows.)
+    media_page(&app).player().unwrap().video.pause();
     app.render_once();
     (app, id)
 }
@@ -2253,4 +2253,141 @@ fn in_a_playlist_the_settings_say_what_plays_by_itself() {
     seek(&mut app, 10.0);
     assert!(stays(&app, 10.0));
     assert!(app.find(Role::Button, "Skip Opening").is_some());
+}
+
+fn subtitles(tracks: &[&str]) -> Vec<crate::api::Subtitle> {
+    tracks
+        .iter()
+        .map(|language| crate::api::Subtitle {
+            title: String::new(),
+            language: (*language).into(),
+            format: crate::api::SubtitleFormat::Srt,
+            url: format!("https://sample/subs/{language}"),
+        })
+        .collect()
+}
+
+fn watches(languages: &[(&str, bool)]) -> Vec<crate::api::ProfileLanguage> {
+    languages
+        .iter()
+        .enumerate()
+        .map(|(i, (language, subtitles))| crate::api::ProfileLanguage {
+            id: format!("mprl-{i}"),
+            language: (*language).into(),
+            priority: i as i64,
+            subtitles: *subtitles,
+        })
+        .collect()
+}
+
+/// A media page playing (see [`playing_app`]) what `opened` adds to a
+/// video that came with nothing.
+fn opened_app(sounds: &[&str], with: impl FnOnce(&mut Opened)) -> (App<State>, u64) {
+    let mut app = app();
+    app.state_mut().open_media(media(1));
+    let id = app.state().top().id;
+    let sounds = sounds
+        .iter()
+        .map(|language| crate::hls::Sound {
+            url: format!("https://sample/audio/{language}.m3u8"),
+            group: "audio".into(),
+            name: String::new(),
+            language: Some((*language).into()),
+            default: false,
+        })
+        .collect();
+    let player = crate::player::Player::idle_with(Duration::from_secs(600), sounds);
+    let mut opened = Opened::bare(player);
+    with(&mut opened);
+    app.state_mut().playback_ready(id, Ok(opened));
+    app.render_once();
+    (app, id)
+}
+
+#[test]
+fn subtitles_turned_on_again_are_the_viewers_not_the_first() {
+    let selected = |app: &App<State>| media_page(app).subtitle.selected();
+    let open = || {
+        opened_app(&[], |opened| {
+            opened.subtitles = subtitles(&["en-US", "fr-FR", "ja-JP"]);
+            opened.languages = watches(&[("ja-JP", true)]);
+        })
+    };
+    // The track their languages ask for shows; off and on again (C), it
+    // is that one still.
+    let (mut app, id) = open();
+    assert_eq!(selected(&app), Some(3));
+    app.state_mut().toggle_subtitles(id);
+    assert_eq!(selected(&app), Some(0));
+    assert!(app.state().subtitles_off);
+    app.state_mut().toggle_subtitles(id);
+    assert_eq!(selected(&app), Some(3));
+
+    // One they chose from the menu comes back instead.
+    assert!(app.click(Role::ComboBox, "Subtitles"));
+    app.render_once();
+    assert!(app.click(Role::ListItem, "fr-FR"));
+    assert_eq!(selected(&app), Some(2));
+    app.state_mut().toggle_subtitles(id);
+    app.state_mut().toggle_subtitles(id);
+    assert_eq!(selected(&app), Some(2));
+
+    // A video opened with the subtitles off starts without, and C turns
+    // on its viewer's track.
+    app.state_mut().toggle_subtitles(id);
+    let off = app.state().subtitles_off;
+    let (mut app, id) = open();
+    app.state_mut().subtitles_off = off;
+    let player = crate::player::Player::idle(Duration::from_secs(600));
+    let mut again = Opened::bare(player);
+    again.subtitles = subtitles(&["en-US", "fr-FR", "ja-JP"]);
+    again.languages = watches(&[("ja-JP", true)]);
+    app.state_mut().playback_ready(id, Ok(again));
+    assert_eq!(selected(&app), Some(0));
+    app.state_mut().toggle_subtitles(id);
+    assert_eq!(selected(&app), Some(3));
+}
+
+#[test]
+fn a_stream_with_several_sounds_has_a_menu_of_them() {
+    let sound = |app: &App<State>| {
+        let player = media_page(app).player().unwrap();
+        (player.sound(), player.sound_language().map(str::to_owned))
+    };
+    // One sound: nothing to choose.
+    let (mut app, _) = opened_app(&["ja"], |_| {});
+    assert!(app.find(Role::ComboBox, "Audio").is_none());
+
+    // English understood without subtitles, anything else read in French.
+    let (mut app, id) = opened_app(&["ja", "en"], |opened| {
+        opened.subtitles = subtitles(&["fr-FR"]);
+        opened.languages = watches(&[("en-US", false), ("fr-FR", true)]);
+    });
+    shot(&mut app, "stage-audio");
+    assert_eq!(sound(&app), (Some(0), Some("ja".into())));
+    assert_eq!(media_page(&app).subtitle.selected(), Some(1));
+    assert!(app.click(Role::ComboBox, "Audio"));
+    app.render_once();
+    shot(&mut app, "stage-audio-menu");
+    assert!(app.click(Role::ListItem, "Audio 2 (en)"));
+    assert_eq!(sound(&app), (Some(1), Some("en".into())));
+    // The subtitles follow the sound.
+    assert_eq!(media_page(&app).subtitle.selected(), Some(0));
+    let stats = app.state().stats(id);
+    let track = stats
+        .iter()
+        .find(|(name, _)| *name == "Sound track")
+        .unwrap();
+    assert_eq!(track.1, "Audio 2 (en), 2 of 2");
+
+    // A (as on the site) goes round them.
+    app.state_mut().next_audio(id);
+    assert_eq!(sound(&app), (Some(0), Some("ja".into())));
+    assert_eq!(media_page(&app).audio.selected(), Some(0));
+    assert_eq!(media_page(&app).subtitle.selected(), Some(1));
+    // Not the subtitles the viewer chose themselves.
+    app.state_mut().toggle_subtitles(id);
+    app.state_mut().toggle_subtitles(id);
+    app.state_mut().next_audio(id);
+    assert_eq!(media_page(&app).subtitle.selected(), Some(1));
 }
