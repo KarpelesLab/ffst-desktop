@@ -936,6 +936,11 @@ impl State {
         let Some(PageKind::Media(p)) = self.page_mut(page_id).map(|p| &p.kind) else {
             return;
         };
+        // One opened in a playlist by its place there has no key until the
+        // playlist says which it is: there is nothing to ask for yet.
+        if p.key.is_empty() {
+            return;
+        }
         let (channel, key) = (p.channel.clone(), p.key.clone());
         self.run(
             move |api| api.media(&channel, &key),
@@ -1048,6 +1053,11 @@ impl State {
                 continue;
             };
             match &mut page.kind {
+                // One still waiting for its playlist to say which media
+                // it is asks for the playlist again, as who is there now.
+                PageKind::Media(p) if p.key.is_empty() => {
+                    self.retry_queue(id);
+                }
                 PageKind::Media(_) => self.load_media(id),
                 PageKind::Channel(p) if p.channel.ready().is_some() => {
                     if lists {

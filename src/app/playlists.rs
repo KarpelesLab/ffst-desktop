@@ -2429,4 +2429,41 @@ mod tests {
         );
         assert_eq!(playing(&s).0.media, Loadable::Failed("No network".into()));
     }
+
+    #[test]
+    fn a_video_waiting_for_its_playlist_isnt_asked_for_without_its_key() {
+        let mut s = state();
+        assert!(s.open_address("@sample/~pl/3"));
+        let id = s.top().id;
+        s.account = super::super::Account::SignedIn {
+            user: None,
+            kept: crate::auth::Kept::SessionOnly,
+        };
+        // Somebody signed in meanwhile: their channels are asked for, and
+        // the playlist again, as them; not a media of no key.
+        let asked = s.asked.get();
+        s.reload_personal(None);
+        assert_eq!(s.asked.get(), asked + 2);
+        assert_eq!(playing(&s).0.media, Loadable::Loading);
+        let asked = s.asked.get();
+        s.load_media(id);
+        assert_eq!(s.asked.get(), asked);
+
+        // Nor one whose playlist had nothing at that place.
+        assert!(s.open_address("@sample/~pl/9"));
+        let failed = s.top().id;
+        s.queue_loaded(failed, Ok(playlist()), Ok((1..=4).map(item).collect()));
+        let asked = s.asked.get();
+        s.load_media(failed);
+        assert_eq!(s.asked.get(), asked);
+        s.back();
+
+        // Once the playlist named it, it is asked for like any other.
+        s.queue_loaded(id, Ok(playlist()), Ok((1..=4).map(item).collect()));
+        let id = s.top().id;
+        assert_eq!(playing(&s).0.key, "key3");
+        let asked = s.asked.get();
+        s.load_media(id);
+        assert_eq!(s.asked.get(), asked + 1);
+    }
 }
