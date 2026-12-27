@@ -392,6 +392,9 @@ pub struct State {
     pub rate: f32,
     /// The viewer turned subtitles off: videos start without them.
     pub subtitles_off: bool,
+    /// The app's place in the system's media controls, while a video is
+    /// open on the page showing. See [`publish`](Self::publish).
+    session: std::cell::RefCell<Option<playback::Published>>,
     /// How the signed-in user wants videos played (their profile's
     /// settings), with the session they were read in: `None` until a video
     /// or the preferences page asked for them. See
@@ -436,6 +439,7 @@ impl State {
             muted: false,
             rate: 1.0,
             subtitles_off: false,
+            session: Default::default(),
             settings: None,
             playlist_ui: PlaylistUi::new(),
             speed: Arc::new(AtomicU64::new(0)),

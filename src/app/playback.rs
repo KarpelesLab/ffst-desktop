@@ -3,6 +3,7 @@
 
 use std::sync::atomic::Ordering;
 
+use stipple::platform::{MediaCommand, MediaMetadata, MediaSession, PlaybackState};
 use stipple::prelude::*;
 use stipple::video::VideoStatus;
 
@@ -39,6 +40,54 @@ impl Opened {
             settings: None,
         }
     }
+}
+
+/// What the system's media controls are told plays: the video open on the
+/// page showing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NowPlaying {
+    pub title: String,
+    /// The channel's name.
+    pub artist: String,
+    /// The media's picture, by its address.
+    pub artwork: Option<String>,
+    pub length: Option<Duration>,
+    pub playing: bool,
+    pub position: Duration,
+    /// How fast it plays, 1 as recorded.
+    pub rate: f64,
+    /// Whether the playlist it plays through has a video before it, and
+    /// one after.
+    pub previous: bool,
+    pub next: bool,
+}
+
+impl NowPlaying {
+    /// The commands the controls offer for it: the site's (play, pause,
+    /// seeking to a place and by ten seconds), and the playlist's ways
+    /// where there is somewhere to go.
+    pub fn commands(&self) -> Vec<MediaCommand> {
+        let mut commands = vec![
+            MediaCommand::Toggle,
+            MediaCommand::Stop,
+            MediaCommand::SeekTo(Duration::ZERO),
+            MediaCommand::SeekForward(SEEK_STEP),
+            MediaCommand::SeekBackward(SEEK_STEP),
+        ];
+        commands.extend(self.previous.then_some(MediaCommand::Previous));
+        commands.extend(self.next.then_some(MediaCommand::Next));
+        commands
+    }
+}
+
+/// How far the system's controls skip, as the site has them.
+const SEEK_STEP: Duration = Duration::from_secs(10);
+
+/// The app in the system's media controls, and what they were last told
+/// of the video: its description is sent again only when it changed.
+pub(super) struct Published {
+    session: MediaSession,
+    described: Option<(NowPlaying, bool)>,
 }
 
 /// The track the subtitles come back to when they are turned on again:
@@ -381,6 +430,128 @@ impl State {
         self.autoskip(page_id);
         // (The playlists': at its end, the next video.)
         self.playback_changed(page_id);
+        self.publish();
+    }
+
+    /// What the system's media controls should say plays: the video open
+    /// on the page showing, or being opened there (paused at its start
+    /// until it is: a playlist going on to its next video stays in the
+    /// controls). `None` when the page showing has none. (A video left
+    /// under another page is paused, and stays so.)
+    pub fn now_playing(&self) -> Option<NowPlaying> {
+        let PageKind::Media(p) = &self.top().kind else {
+            return None;
+        };
+        let video = match &p.playback {
+            Playback::Playing(player) => Some(&player.video),
+            Playback::Starting => None,
+            _ => return None,
+        };
+        let media = p.media.ready();
+        let channel = media.and_then(|m| m.channel.as_ref());
+        let queue = p.queue.as_ref();
+        let told = media
+            .map(|m| Duration::from_secs_f64(m.duration.max(0.0)))
+            .filter(|length| !length.is_zero());
+        Some(NowPlaying {
+            title: media.map(|m| m.name.clone()).unwrap_or_default(),
+            artist: channel.map(|c| c.name.clone()).unwrap_or_default(),
+            artwork: media.and_then(|m| m.poster.clone().or_else(|| m.thumbnail.clone())),
+            length: video.and_then(|v| v.duration()).or(told),
+            playing: video.is_some_and(|v| v.is_playing() && v.status() != VideoStatus::Ended),
+            position: video.map(|v| v.position()).unwrap_or_default(),
+            rate: video.map_or(1.0, |v| f64::from(v.playback_rate())),
+            previous: queue.is_some_and(|q| q.neighbour(false).is_some()),
+            next: p.has_next(),
+        })
+    }
+
+    /// Tell the system's media controls what plays ([`now_playing`]
+    /// (Self::now_playing)), take the app out of them when nothing does.
+    /// Called whenever that may have changed: each time the video says so
+    /// and each time the window is drawn.
+    pub fn publish(&self) {
+        // (The tests have no system to tell.)
+        if self.handle.is_none() {
+            return;
+        }
+        let mut held = self.session.borrow_mut();
+        let Some(now) = self.now_playing() else {
+            // (Dropped, the session leaves the controls.)
+            *held = None;
+            return;
+        };
+        if held.is_none() {
+            // Where the system has no such controls, there is nothing to say.
+            *held = MediaSession::new().ok().map(|session| Published {
+                session,
+                described: None,
+            });
+        }
+        let Some(published) = held.as_mut() else {
+            return;
+        };
+        // Its picture, once it is there: asked for like any other.
+        let artwork = now.artwork.as_ref().and_then(|url| self.images.get(url));
+        // (What the position doesn't change: the rest is sent each time,
+        // which the session takes as nothing new while it plays on.)
+        let described = NowPlaying {
+            playing: false,
+            position: Duration::ZERO,
+            rate: 1.0,
+            ..now.clone()
+        };
+        let described = (described, artwork.is_some());
+        if published.described.as_ref() != Some(&described) {
+            let mut metadata = MediaMetadata::new(now.title.clone()).artist(now.artist.clone());
+            if let Some(length) = now.length {
+                metadata = metadata.duration(length);
+            }
+            if let Some(artwork) = artwork {
+                metadata = metadata.artwork(artwork);
+            }
+            published.session.set_metadata(metadata);
+            published.session.set_commands(&now.commands());
+            published.described = Some(described);
+        }
+        let state = match now.playing {
+            true => PlaybackState::Playing,
+            false => PlaybackState::Paused,
+        };
+        published
+            .session
+            .set_playback(state, now.position, now.rate);
+    }
+
+    /// Whether the app is in the system's media controls.
+    #[cfg(test)]
+    pub fn published(&self) -> bool {
+        self.session.borrow().is_some()
+    }
+
+    /// The system's media controls, a media key or a headset asked for
+    /// `command`: it is the video's on the page showing.
+    pub fn media_command(&mut self, command: MediaCommand) {
+        let id = self.top().id;
+        // (The playlist's ways need no video open: one may be on its way.)
+        match command {
+            MediaCommand::Next => self.queue_step(id, true),
+            MediaCommand::Previous => self.queue_step(id, false),
+            _ => {}
+        }
+        if let Some(player) = self.media_page(id).and_then(|p| p.player()) {
+            let video = &player.video;
+            match command {
+                MediaCommand::Play => video.play(),
+                MediaCommand::Pause | MediaCommand::Stop => video.pause(),
+                MediaCommand::Toggle => self.toggle_play(id),
+                MediaCommand::SeekTo(at) => video.seek(at.min(video.duration().unwrap_or(at))),
+                MediaCommand::SeekForward(by) => self.seek_by(id, by.as_secs_f64()),
+                MediaCommand::SeekBackward(by) => self.seek_by(id, -by.as_secs_f64()),
+                _ => {}
+            }
+        }
+        self.publish();
     }
 
     /// Whether the next video of a playlist starts by itself when one

@@ -40,6 +40,8 @@ fn build(state: State) -> App<State> {
         .theme(Theme::dark())
         .menu(menu)
         .on_window_change(|s: &mut State, _, window| s.fullscreen = window.fullscreen)
+        // The system's media controls, the keyboard's media keys, a headset.
+        .on_media_command(State::media_command)
         .logical_size(Size::new(1280.0, 800.0))
         .min_size(Size::new(640.0, 420.0))
 }

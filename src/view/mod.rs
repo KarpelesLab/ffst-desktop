@@ -27,6 +27,8 @@ const PAD: f64 = 20.0;
 pub fn view(state: &State, cx: &mut Cx<State>) -> Element {
     state.images.begin_build();
     cx.set_window_title(state.title());
+    // The system's media controls say what the window shows playing.
+    state.publish();
     let page = state.top();
     // The whole screen is the video's when it is asked for.
     if let PageKind::Media(p) = &page.kind

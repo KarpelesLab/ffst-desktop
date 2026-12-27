@@ -2447,3 +2447,90 @@ fn a_narrow_window_keeps_every_control_of_the_video() {
     assert!(screen.bounds.max_x() <= window.max_x());
     assert!(app.find(Role::Button, "Mute").is_some());
 }
+
+#[test]
+fn the_systems_media_controls_are_told_what_plays_and_are_obeyed() {
+    use stipple::platform::MediaCommand;
+    // Nothing plays on the home feed.
+    let mut home = app();
+    assert_eq!(home.state().now_playing(), None);
+    assert!(home.media_command(MediaCommand::Toggle));
+
+    // The second video of a playlist of five.
+    let mut app = series_app();
+    let now = app.state().now_playing().expect("a video is open");
+    assert_eq!(now.title, media(2).name);
+    assert_eq!(now.artist, "Sample Channel");
+    assert_eq!(now.artwork.as_deref(), Some("https://sample/thumb/2"));
+    assert_eq!(now.length, Some(Duration::from_secs(1500)));
+    assert!(now.playing && now.rate == 1.0);
+    assert!(now.previous && now.next);
+    assert!(now.commands().contains(&MediaCommand::Next));
+
+    // Pause, play, and to a place.
+    let playing = |app: &App<State>| app.state().now_playing().unwrap().playing;
+    assert!(app.media_command(MediaCommand::Pause));
+    assert!(!playing(&app));
+    app.media_command(MediaCommand::Toggle);
+    assert!(playing(&app));
+    app.media_command(MediaCommand::Stop);
+    assert!(!playing(&app));
+    app.media_command(MediaCommand::SeekTo(Duration::from_secs(200)));
+    assert_eq!(position(&app, 200.0), 200.0);
+    app.media_command(MediaCommand::SeekForward(Duration::from_secs(10)));
+    assert_eq!(position(&app, 210.0), 210.0);
+    app.media_command(MediaCommand::SeekBackward(Duration::from_secs(10)));
+    assert_eq!(position(&app, 200.0), 200.0);
+    // Past the end is the end.
+    app.media_command(MediaCommand::SeekTo(Duration::from_secs(9000)));
+    assert_eq!(position(&app, 1500.0), 1500.0);
+
+    // Through the playlist: the one before, where nothing is before it.
+    app.media_command(MediaCommand::Previous);
+    assert_eq!(playing_key(&app), "key1");
+    app.media_command(MediaCommand::Previous);
+    assert_eq!(playing_key(&app), "key1");
+    app.media_command(MediaCommand::Next);
+    assert_eq!(playing_key(&app), "key2");
+    // (Nothing opens a video here: none plays.)
+    assert_eq!(app.state().now_playing(), None);
+    // One on its way is in the controls already, paused at its start.
+    if let Some(PageKind::Media(page)) = app.state_mut().pages.last_mut().map(|p| &mut p.kind) {
+        page.playback = Playback::Starting;
+    }
+    let now = app.state().now_playing().expect("a video is on its way");
+    assert_eq!(now.title, media(2).name);
+    assert!(!now.playing && now.position.is_zero());
+    assert_eq!(now.length, Some(Duration::from_secs(469)));
+
+    // A video played alone has nowhere to go.
+    let (app, _) = playing_app(600);
+    let now = app.state().now_playing().unwrap();
+    assert!(!now.previous && !now.next && !now.playing);
+    assert!(!now.commands().contains(&MediaCommand::Next));
+    assert!(now.commands().contains(&MediaCommand::Toggle));
+}
+
+fn playing_key(app: &App<State>) -> String {
+    playing(app).0
+}
+
+#[test]
+fn the_app_is_in_the_media_controls_while_a_video_shows() {
+    let (mut app, _) = playing_app(600);
+    // (Without the app's handle the state touches nothing outside it:
+    // given one here, after the pages are loaded, it has a session, which
+    // reaches no system as no event loop runs.)
+    assert!(!app.state().published());
+    let handle = app.handle();
+    app.state_mut().handle = Some(handle);
+    app.render_once();
+    assert!(app.state().published());
+    // Told again, it is the same one.
+    app.state().publish();
+    assert!(app.state().published());
+    // Back on the home feed, nothing plays: it leaves them.
+    app.state_mut().back();
+    app.render_once();
+    assert!(!app.state().published());
+}
