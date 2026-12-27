@@ -472,7 +472,7 @@ impl State {
     /// and each time the window is drawn.
     pub fn publish(&self) {
         // (The tests have no system to tell.)
-        if self.handle.is_none() || cfg!(test) {
+        if self.handle.is_none() {
             return;
         }
         let mut held = self.session.borrow_mut();
