@@ -2106,8 +2106,9 @@ fn openings_are_skipped_without_asking_where_the_profile_says() {
     let (mut app, _) = episode_app();
     media_page(&app).player().unwrap().video.play();
 
-    // As the site has it for nobody (after the first episode), a video
-    // played alone shows its opening.
+    // As a profile is until its owner changes it (after the first
+    // episode), a video played alone shows its opening.
+    app.state_mut().keep_settings(Default::default());
     seek(&mut app, 61.0);
     assert!(stays(&app, 61.0));
     app.state_mut().keep_settings(settings("never"));
@@ -2210,11 +2211,18 @@ fn in_a_playlist_the_settings_say_what_plays_by_itself() {
         autoskip: autoskip.into(),
         ..Default::default()
     };
-    // As the site has them for nobody: the next video starts by itself,
-    // and openings are skipped after a playlist's first video.
+    // For nobody, as on the site: the next video starts by itself, and
+    // nothing is skipped without asking.
     let mut app = series_app();
     assert!(app.state().autoplays_next());
     seek(&mut app, 61.0);
+    assert!(stays(&app, 61.0));
+    assert!(app.find(Role::Button, "Skip Opening").is_some());
+
+    // As a profile is until its owner changes it: openings are skipped
+    // after a playlist's first video.
+    app.state_mut().keep_settings(Default::default());
+    seek(&mut app, 62.0);
     assert_eq!(position(&app, 150.0), 150.0);
     // The ending is all that is left of it: on to the next.
     seek(&mut app, 1301.0);
@@ -2242,6 +2250,7 @@ fn in_a_playlist_the_settings_say_what_plays_by_itself() {
 
     // The playlist's first video shows its opening.
     let mut app = series_app();
+    app.state_mut().keep_settings(Default::default());
     assert!(app.click(Role::Button, "Previous"));
     assert_eq!(playing(&app), ("key1".into(), Some(0)));
     if let Some(PageKind::Media(page)) = app.state_mut().pages.last_mut().map(|p| &mut p.kind) {

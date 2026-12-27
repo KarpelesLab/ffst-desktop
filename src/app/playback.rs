@@ -563,8 +563,13 @@ impl State {
     /// Take the video playing on page `page_id` past the opening or the
     /// ending it is in, when the viewer's settings say to without asking
     /// (see [`timeline::autoskips`]). Once for each: one gone back to
-    /// plays.
+    /// plays. Only for a viewer whose settings are known: nobody chose to
+    /// have anything skipped for whoever isn't signed in, and the site
+    /// skips nothing by itself.
     fn autoskip(&mut self, page_id: u64) {
+        if !matches!(&self.settings, Some((api, _)) if api.same_session(&self.api)) {
+            return;
+        }
         let setting = self.settings().autoskip;
         let next = self.autoplays_next();
         let Some(p) = self.media_page(page_id) else {
