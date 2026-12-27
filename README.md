@@ -15,7 +15,7 @@ and [rsurl](https://github.com/KarpelesLab/rsurl) (HTTP).
   `@channel/~playlist`, or a link pasted) opens that page instead, unlisted
   playlists included.
 - A video's page: the video playing, what it is, its channel, its comments.
-- A channel's page: its videos and its playlists.
+- A channel's page: its banner, its videos and its playlists.
 - A playlist's page: its videos in their order, and what it is about on
   other sites. A video opened from it plays the playlist through: the list
   shows under the video, with the one before and the next a button away,
@@ -24,9 +24,12 @@ and [rsurl](https://github.com/KarpelesLab/rsurl) (HTTP).
 - Signed in: like videos, follow channels, comment, and the list of channels
   you follow. Your content preferences on the site apply to the feeds.
 - Signed in, your own channels ("My channels" in the Account menu): make
-  one, delete one. On a channel of yours, all of its videos, the private,
-  unlisted and not yet ready ones included, each saying which; and its
-  settings: its name, its icon and its banner.
+  one, and from each, upload to it. On a channel of yours, all of its
+  videos, the private, unlisted and not yet ready ones included, each
+  saying which, with what to do to it beside it (manage it, add it to a
+  playlist, delete it); and its settings: its name, its icon and its
+  banner. A channel is yours where the platform says you may change it,
+  whether or not it lists it among yours, as on the site.
 - Your preferences (Account > Preferences): what is listed, the playback
   settings the site keeps, and the languages you watch in, in your order,
   each with its subtitles or its sound only.
@@ -38,9 +41,14 @@ and [rsurl](https://github.com/KarpelesLab/rsurl) (HTTP).
   made of its file, and their streams' titles.
 - A video the platform is still encoding says so, and plays once it is
   ready.
-- Signed in: add videos to your channels (Account, Upload): files chosen
-  or dropped on the page, sent three at a time, and links (a file's
-  address, a magnet link) that ff.st fetches by itself.
+- Signed in: add videos to your channels (Account, Upload, or "Upload" on
+  a channel of yours): files chosen or dropped on the page, sent three at
+  a time, and links (a file's address, a magnet link) that ff.st fetches
+  by itself. Either can go straight into one of the channel's playlists
+  ("Upload to this playlist" on a playlist's page chooses it): for a link,
+  the one its title names unless you pick another, or a new one made
+  there. What is added shows in the channel's list of all its videos, and
+  in the playlist, as it arrives.
 
 On your own channels, signed in: all of a channel's playlists (the unlisted
 and the private ones too), a new one, and on a playlist's page its name, who
@@ -49,6 +57,9 @@ with Up and Down or by dragging one onto the place it should take), a find
 and replace over its videos' titles, and its links to IMDb, TMDB, TheTVDB,
 MyAnimeList, AniList and Kitsu. A video of yours has "Add to playlist" on
 its page.
+
+A channel or a video renamed or deleted is so on every page open: the
+cards of the lists follow, and the pages of what is gone close.
 
 Signing in happens in your browser: the app opens the site's sign-in page
 and carries on once you approved it there. The token is kept in the OS's
