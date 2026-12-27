@@ -127,10 +127,62 @@ fn refresh(refresh_token: &str) -> Result<Token> {
     Ok(token)
 }
 
+/// Ask the token endpoint, as a form: the way OAuth2 has it, and the way
+/// the platform's other clients do. Its answer is the token itself, or,
+/// where `noraw` is heard, the platform's usual envelope around it (as its
+/// errors always are), so both are read.
 fn token_request(params: Value) -> Result<Token> {
-    let r = client().do_request("OAuth2:token", "POST", params)?;
-    token_from(r.data.as_ref().unwrap_or(&Value::Null))
-        .ok_or_else(|| Error::new("The platform returned no access token."))
+    let form: Vec<String> = params
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(key, value)| {
+            let value = match value {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            format!("{key}={}", percent(&value))
+        })
+        .collect();
+    let unreachable = |e: &dyn std::fmt::Display| Error::new(format!("Couldn't reach {HOST}: {e}"));
+    let response = rsurl::Request::new("POST", &format!("https://{HOST}/_rest/OAuth2:token"))
+        .map_err(|e| unreachable(&e))?
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(form.join("&"))
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .max_time(std::time::Duration::from_secs(30))
+        .send()
+        .map_err(|e| unreachable(&e))?;
+    let answer: Value = serde_json::from_slice(&response.body)
+        .map_err(|_| Error::new("The platform's answer to the sign-in couldn't be read."))?;
+    token_answer(&answer)
+}
+
+/// The token in the token endpoint's answer, or why there is none.
+fn token_answer(answer: &Value) -> Result<Token> {
+    if answer["result"].as_str() == Some("error") || answer["error"].is_string() {
+        let why = ["error_description", "error"]
+            .iter()
+            .find_map(|key| answer[*key].as_str())
+            .unwrap_or("The platform refused the sign-in.");
+        return Err(Error::new(why));
+    }
+    let token = match answer.get("data") {
+        Some(data) if answer.get("result").is_some() => data,
+        _ => answer,
+    };
+    token_from(token).ok_or_else(|| Error::new("The platform returned no access token."))
+}
+
+fn percent(text: &str) -> String {
+    text.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                char::from(b).to_string()
+            }
+            b => format!("%{b:02X}"),
+        })
+        .collect()
 }
 
 /// A token out of the platform's (or the store's) JSON.
@@ -243,6 +295,23 @@ mod tests {
     }
 
     #[test]
+    fn the_token_endpoint_answers_bare_or_in_the_envelope() {
+        let token = json!({"access_token": "a", "refresh_token": "r", "expires_in": 3600, "token_type": "bearer"});
+        for answer in [token.clone(), json!({"result": "success", "data": token})] {
+            let read = token_answer(&answer).unwrap();
+            assert_eq!(
+                (read.access_token.as_str(), read.refresh_token.as_str()),
+                ("a", "r")
+            );
+        }
+        let refused = json!({"result": "error", "error": "Invalid code", "token": "unknown_error"});
+        assert_eq!(token_answer(&refused).unwrap_err().message, "Invalid code");
+        let oauth = json!({"error": "invalid_grant", "error_description": "Code expired"});
+        assert_eq!(token_answer(&oauth).unwrap_err().message, "Code expired");
+        assert_eq!(percent("a b&c=é"), "a%20b%26c%3D%C3%A9");
+    }
+
+    #[test]
     fn an_answer_without_tokens_is_no_token() {
         assert!(token_from(&json!({})).is_none());
         assert!(token_from(&json!({"access_token": ""})).is_none());
@@ -261,6 +330,8 @@ mod live {
     fn live_a_sign_in_starts_and_can_be_cancelled() {
         let pending = begin().expect("a poll token");
         assert!(pending.url.starts_with("https://ff.st/_rest/OAuth2:auth?"));
+        // The token endpoint is reached and its refusal read.
+        assert_eq!(exchange("bogus").unwrap_err().message, "Invalid code");
         assert!(pending.url.contains(CLIENT_ID));
         assert!(pending.expires > Instant::now() + Duration::from_secs(60));
         let cancel = AtomicBool::new(true);
