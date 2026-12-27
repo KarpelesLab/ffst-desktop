@@ -243,11 +243,11 @@ impl State {
                 };
                 let start = resume.unwrap_or(Duration::from_secs_f64(watch.position.max(0.0)));
                 // A video that opens on its publisher's logo starts after
-                // it, as on the site (unless it goes on from further).
-                let start = match timeline::after_intro(&chapters) {
-                    Some(after) if start.as_secs_f64() < after => Duration::from_secs_f64(after),
-                    _ => start,
-                };
+                // it, as on the site (unless it goes on from further), and
+                // so does one that starts over, left at its end.
+                let beginning = timeline::after_intro(&chapters).unwrap_or(0.0);
+                let beginning = Duration::from_secs_f64(beginning.max(0.0));
+                let start = start.max(beginning);
                 let report = {
                     let api = api.clone();
                     move |at: Duration, seconds: u64| {
@@ -271,6 +271,7 @@ impl State {
                     box_height,
                     volume,
                     muted,
+                    beginning,
                     languages: api::sound_languages(&languages),
                     speed,
                     notify: Box::new(move || {

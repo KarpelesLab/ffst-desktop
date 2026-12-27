@@ -130,6 +130,9 @@ pub struct Options {
     pub box_height: u32,
     pub volume: f32,
     pub muted: bool,
+    /// Where the video begins when it starts over rather than where it
+    /// was asked to (see [`starts_at`]): past its publisher's logo.
+    pub beginning: Duration,
     /// The languages the viewer listens in, the preferred first: the
     /// sound is the first of them the stream has, else the stream's own
     /// choice.
@@ -636,6 +639,16 @@ fn watch(
     }
 }
 
+/// Where a video `length` long starts when asked to start at `start`:
+/// there, unless that is within its last ten seconds (not from the
+/// credits: a video left at its end starts over), and then at its
+/// `beginning`, as one never watched does.
+fn starts_at(start: Duration, beginning: Duration, length: Duration) -> Duration {
+    let leaves_some = |at: &Duration| *at + Duration::from_secs(10) < length;
+    let mut places = [start, beginning].into_iter();
+    places.find(leaves_some).unwrap_or(Duration::ZERO)
+}
+
 impl Player {
     /// Read the stream at `url` and start feeding a video from it, paused
     /// at `start`. This fetches the playlists: call it off the UI thread.
@@ -722,12 +735,7 @@ impl Player {
             std::thread::spawn(move || serve(shared, track, asked));
         }
         // Where it starts is the app's to feed; from there the video asks.
-        // (Not from the credits: a video left at its end starts over.)
-        let start = if start + Duration::from_secs(10) < length {
-            start
-        } else {
-            Duration::ZERO
-        };
+        let start = starts_at(start, options.beginning, length);
         if !start.is_zero() {
             video.seek(start);
         }
@@ -905,6 +913,28 @@ impl Drop for Player {
 mod tests {
     use super::*;
     use crate::hls::Codec;
+
+    #[test]
+    fn a_video_left_at_its_end_starts_over_past_its_logo() {
+        let seconds = Duration::from_secs;
+        let (logo, length) = (seconds(8), seconds(600));
+        // Where it was left, while something of it is left to watch.
+        assert_eq!(starts_at(seconds(300), logo, length), seconds(300));
+        assert_eq!(starts_at(seconds(589), logo, length), seconds(589));
+        // Left in its last ten seconds: from its beginning, which is past
+        // the logo it opens on.
+        assert_eq!(starts_at(seconds(590), logo, length), logo);
+        assert_eq!(
+            starts_at(seconds(600), Duration::ZERO, length),
+            Duration::ZERO
+        );
+        // (A video that is all logo, or shorter than that, from its start.)
+        assert_eq!(starts_at(seconds(9), logo, seconds(12)), Duration::ZERO);
+        assert_eq!(
+            starts_at(Duration::ZERO, Duration::ZERO, seconds(4)),
+            Duration::ZERO
+        );
+    }
 
     fn variant(height: u32, codec: Codec, bandwidth: u64) -> Variant {
         Variant {
@@ -1087,6 +1117,7 @@ mod live {
                 box_height: 720,
                 volume: 1.0,
                 muted: true,
+                beginning: Duration::ZERO,
                 languages: Vec::new(),
                 speed: Arc::new(AtomicU64::new(0)),
                 notify: Box::new(|| {}),
