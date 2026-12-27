@@ -1250,3 +1250,344 @@ fn a_video_being_prepared_says_so_instead_of_playing() {
     app.render_once();
     assert!(app.find(Role::Button, "Play").is_some());
 }
+
+// ---- Uploading -----------------------------------------------------------
+
+mod upload {
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::api::{self, Api, Uploaded};
+    use crate::app::upload::{Uploader, Uploads};
+    use crate::app::{FileState, UrlStage};
+
+    fn own(n: u32) -> Channel {
+        Channel {
+            id: format!("chan-{n}"),
+            key: format!("mine{n}"),
+            name: format!("My channel {n}"),
+            ..Channel::default()
+        }
+    }
+
+    /// The app, signed in as someone with two channels, on the Upload page.
+    fn app_uploading(uploads: Uploads) -> App<State> {
+        let mut app = app();
+        let state = app.state_mut();
+        state.account = Account::SignedIn {
+            user: Some(User { name: "Ada".into() }),
+            kept: Kept::Stored,
+        };
+        state.mine = Loadable::Ready(vec![own(1), own(2)]);
+        state.uploads = uploads;
+        state.open_upload();
+        app.render_once();
+        app
+    }
+
+    /// Empty files to queue, in a folder of their own that goes with this.
+    struct Files(PathBuf);
+
+    impl Files {
+        fn new(test: &str, names: &[&str]) -> Self {
+            let dir = std::env::temp_dir().join(format!("ffst-{test}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            for name in names {
+                std::fs::write(dir.join(name), [0; 2000]).unwrap();
+            }
+            Files(dir)
+        }
+
+        fn paths(&self, names: &[&str]) -> Vec<PathBuf> {
+            names.iter().map(|name| self.0.join(name)).collect()
+        }
+    }
+
+    impl Drop for Files {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn state_of(app: &App<State>, name: &str) -> FileState {
+        let items = &app.state().uploads.items;
+        let item = items.iter().find(|i| i.name == name);
+        item.unwrap_or_else(|| panic!("no {name}")).state.clone()
+    }
+
+    /// In place of the platform: half of each file arrives at once, the
+    /// rest when `open` says, unless it is cancelled first. A file whose
+    /// name starts with `bad` never makes it.
+    #[derive(Default)]
+    struct Fake {
+        open: AtomicBool,
+        /// How many are being sent, and the most that ever were.
+        active: AtomicUsize,
+        most: AtomicUsize,
+    }
+
+    impl Uploader for Fake {
+        fn upload(
+            &self,
+            _: &Api,
+            channel_id: &str,
+            path: &Path,
+            cancel: &AtomicBool,
+            sent: Box<dyn Fn(u64) + Send + Sync>,
+        ) -> api::Result<Uploaded> {
+            let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most.fetch_max(active, Ordering::SeqCst);
+            sent(1000);
+            let cancelled = loop {
+                if cancel.load(Ordering::SeqCst) {
+                    break true;
+                }
+                if self.open.load(Ordering::SeqCst) {
+                    break false;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            };
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+            if cancelled {
+                return Err(api::Error::new("Cancelled"));
+            }
+            if name.starts_with("bad") {
+                return Err(api::Error::new("The platform refused it."));
+            }
+            sent(2000);
+            Ok(Uploaded {
+                id: format!("chmed-{name}"),
+                key: format!("{name}-in-{channel_id}"),
+            })
+        }
+    }
+
+    /// Run what the workers send back until `done`.
+    fn wait_for(app: &mut App<State>, what: &str, done: impl Fn(&App<State>) -> bool) {
+        let until = Instant::now() + Duration::from_secs(20);
+        while !done(app) {
+            assert!(Instant::now() < until, "timed out waiting for {what}");
+            app.run_pending();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        app.render_once();
+    }
+
+    #[test]
+    fn uploading_needs_an_account_and_a_channel() {
+        let mut app = app();
+        // Signed out, the menu's entry isn't there; asked for anyway, it
+        // offers to sign in.
+        app.state_mut().open_upload();
+        assert!(matches!(top(&app), PageKind::Feed(_)));
+        app.render_once();
+        assert_eq!(
+            app.state().toasts.items()[0].action_label(),
+            Some("Sign in")
+        );
+
+        let mut app = app_uploading(Uploads::default());
+        assert_eq!(app.state().title(), "Upload - FF.ST");
+        app.state_mut().mine = Loadable::Ready(Vec::new());
+        shot(&mut app, "upload-no-channel");
+        assert!(app.find(Role::Button, "Open ff.st").is_some());
+        assert!(app.find(Role::Button, "Choose a file…").is_none());
+
+        app.state_mut().mine = Loadable::Loading;
+        app.render_once();
+        assert!(app.find(Role::Button, "Open ff.st").is_none());
+        app.state_mut().mine = Loadable::Failed("ff.st couldn't be reached.".into());
+        app.render_once();
+        assert!(app.find_text("ff.st couldn't be reached.").is_some());
+        assert!(app.find(Role::Button, "Try again").is_some());
+
+        // The page is nobody's once signed out.
+        app.state_mut().account = Account::SignedOut;
+        shot(&mut app, "upload-signed-out");
+        assert!(
+            app.find_text("Sign in to upload videos to your channels.")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn the_account_menu_opens_the_upload_page() {
+        let mut app = app();
+        app.state_mut().account = Account::SignedIn {
+            user: Some(User { name: "Ada".into() }),
+            kept: Kept::Stored,
+        };
+        app.state_mut().mine = Loadable::Ready(vec![own(1)]);
+        app.render_once();
+        let account = app.find_text("Account").expect("the Account menu");
+        assert!(app.click_at(account.bounds.center()));
+        app.render_once();
+        shot(&mut app, "upload-menu");
+        let entry = app.find_text("Upload").expect("its Upload entry");
+        assert!(app.click_at(entry.bounds.center()));
+        app.render_once();
+        assert!(matches!(top(&app), PageKind::Upload));
+        assert!(app.find(Role::Button, "Choose a file…").is_some());
+        assert!(app.find_text("Drop video files here").is_some());
+    }
+
+    #[test]
+    fn dropped_files_queue_and_upload_three_at_a_time() {
+        let names = ["a.mp4", "bad.mkv", "c.mp4", "d.webm", "e.mov"];
+        let files = Files::new("drop", &names);
+        let fake = Arc::new(Fake::default());
+        let mut app = app_uploading(Uploads::with_uploader(fake.clone()));
+        // The workers report through the app; nothing else is asked of
+        // the network here.
+        let handle = app.handle();
+        app.state_mut().handle = Some(handle);
+
+        // Onto the second channel.
+        app.state_mut().uploads.channel.set_selected(Some(1));
+        app.render_once();
+        let middle = Point::new(500.0, 400.0);
+        assert!(app.drag_enter(middle, DragOffer::FILES));
+        assert!(app.state().uploads.hover);
+        assert!(app.drop_data(middle, &DropData::Files(files.paths(&names))));
+        assert!(!app.state().uploads.hover);
+        shot(&mut app, "upload-queued");
+        for name in names {
+            assert!(app.find_text(name).is_some(), "{name} isn't listed");
+            assert_eq!(state_of(&app, name), FileState::Queued);
+        }
+        assert!(app.find_text("2.0 KB · to My channel 2").is_some());
+        // Nothing leaves before it is told to.
+        assert_eq!(fake.most.load(Ordering::SeqCst), 0);
+
+        assert!(app.click(Role::Button, "Upload 5 files"));
+        wait_for(&mut app, "three files half sent", |app| {
+            let items = &app.state().uploads.items;
+            items.iter().filter(|i| i.sent == 1000).count() == 3
+        });
+        shot(&mut app, "upload-uploading");
+        assert_eq!(state_of(&app, "c.mp4"), FileState::Uploading);
+        assert_eq!(state_of(&app, "d.webm"), FileState::Queued);
+        assert!(app.find_text("Uploading… 50%").is_some());
+        assert!(app.find(Role::ProgressBar, "Progress of a.mp4").is_some());
+        assert!(app.find(Role::Button, "Uploading…").is_some());
+        // One on its way can't be removed, only cancelled.
+        assert!(app.find(Role::Button, "Remove a.mp4").is_none());
+        assert!(app.find(Role::Button, "Remove d.webm").is_some());
+
+        // Cancelling one makes room for the next.
+        assert!(app.click(Role::Button, "Cancel c.mp4"));
+        wait_for(&mut app, "c.mp4 to stop", |app| {
+            state_of(app, "c.mp4") == FileState::Cancelled
+                && state_of(app, "d.webm") == FileState::Uploading
+        });
+        assert_eq!(state_of(&app, "e.mov"), FileState::Queued);
+
+        fake.open.store(true, Ordering::SeqCst);
+        wait_for(&mut app, "the queue to empty", |app| {
+            !app.state().uploads.uploading()
+        });
+        shot(&mut app, "upload-finished");
+        assert_eq!(fake.most.load(Ordering::SeqCst), 3);
+        assert_eq!(fake.active.load(Ordering::SeqCst), 0);
+        for name in ["a.mp4", "d.webm", "e.mov"] {
+            assert_eq!(state_of(&app, name), FileState::Done);
+        }
+        assert_eq!(
+            state_of(&app, "bad.mkv"),
+            FileState::Failed("The platform refused it.".into())
+        );
+        assert!(app.find_text("Failed: The platform refused it.").is_some());
+        assert!(app.find_text("Cancelled").is_some());
+        assert!(app.find(Role::Button, "Retry failed (2)").is_some());
+
+        // The cancelled one, again, on its own.
+        assert!(app.click(Role::Button, "Retry c.mp4"));
+        wait_for(&mut app, "c.mp4 to arrive", |app| {
+            state_of(app, "c.mp4") == FileState::Done
+        });
+        assert!(matches!(state_of(&app, "bad.mkv"), FileState::Failed(_)));
+
+        assert!(app.click(Role::Button, "Remove bad.mkv"));
+        app.render_once();
+        assert!(app.find_text("bad.mkv").is_none());
+        // All there: nothing left to send.
+        assert!(app.find(Role::Button, "Upload").is_some());
+
+        // A file that arrived opens as the video it became.
+        app.state_mut().handle = None;
+        assert!(app.click(Role::Button, "Open a.mp4"));
+        let PageKind::Media(page) = top(&app) else {
+            panic!("not its page: {:?}", top(&app));
+        };
+        assert_eq!(
+            (page.channel.as_str(), page.key.as_str()),
+            ("mine2", "a-in-chan-2")
+        );
+        assert!(app.click(Role::Button, "Back"));
+        assert!(app.click(Role::Button, "Clear uploaded"));
+        assert!(app.state().uploads.items.is_empty());
+    }
+
+    #[test]
+    fn an_address_is_added_and_followed() {
+        let mut app = app_uploading(Uploads::default());
+        assert!(app.find(Role::Button, "Add").is_some());
+        assert!(!app.state().can_add_from_url());
+
+        // A link dropped on the page is the address, and names the video.
+        let link = "https://example.com/files/Some.Show.S01E02.1080p.WEB-DL.mkv";
+        let middle = Point::new(500.0, 400.0);
+        assert!(app.drop_data(middle, &DropData::Text(format!(" {link}\n"))));
+        assert_eq!(app.state().uploads.link.text(), link);
+        assert_eq!(app.state().uploads.name.text(), "Some Show S01E02");
+        // Typed, it does the same.
+        app.state_mut().uploads.link.clear();
+        app.state_mut().uploads.name.clear();
+        app.render_once();
+        // (The first field is the bar's search.)
+        assert!(click_field(&mut app, 1));
+        assert!(app.type_text("magnet:?xt=urn:btih:abc&dn=Other.Film.720p.mkv"));
+        assert_eq!(app.state().uploads.name.text(), "Other Film");
+        shot(&mut app, "upload-address");
+
+        assert!(app.click(Role::Button, "Add"));
+        assert_eq!(
+            app.state().uploads.job.as_ref().map(|job| &job.stage),
+            Some(&UrlStage::Starting)
+        );
+        app.render_once();
+        assert!(app.find_text("The download is starting…").is_some());
+        assert!(app.find(Role::Button, "Adding…").is_some());
+
+        // What the platform would answer, as the thread following the job
+        // hands it over.
+        app.state_mut().url_started(1, Ok("job-1".into()));
+        app.state_mut().url_polled(1, Ok(api::Job::Running), None);
+        shot(&mut app, "upload-address-fetching");
+        assert!(app.find_text("The download is under way…").is_some());
+        app.state_mut().url_polled(1, Ok(api::Job::Failed), None);
+        app.render_once();
+        assert!(app.find_text("The download failed.").is_some());
+
+        assert!(app.click(Role::Button, "Try again"));
+        app.state_mut().url_started(2, Ok("job-2".into()));
+        let done = api::Job::Done(vec!["chmed-9".into()]);
+        app.state_mut()
+            .url_polled(2, Ok(done), Some("other-film".into()));
+        shot(&mut app, "upload-address-done");
+        assert!(app.find_text("Added to My channel 1.").is_some());
+        assert!(app.state().uploads.link.is_empty());
+        assert!(app.click(Role::Button, "Open it"));
+        let PageKind::Media(page) = top(&app) else {
+            panic!("not its page: {:?}", top(&app));
+        };
+        assert_eq!(
+            (page.channel.as_str(), page.key.as_str()),
+            ("mine1", "other-film")
+        );
+    }
+}

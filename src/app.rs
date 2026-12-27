@@ -26,6 +26,8 @@ mod preferences;
 pub use preferences::Preferences;
 pub use preferences::{PreferencesPage, Setting};
 pub mod manage;
+pub(crate) mod upload;
+pub use upload::{FileState, Item, Uploads, UrlStage};
 
 /// The search field's key, to give it the keyboard by.
 pub const SEARCH_FIELD: &str = "search";
@@ -286,6 +288,8 @@ pub enum PageKind {
     Mine(MinePage),
     Preferences(PreferencesPage),
     Manage(manage::ManagePage),
+    /// Adding videos: what it shows is the app's ([`State::uploads`]).
+    Upload,
 }
 
 /// A page on the navigation stack.
@@ -340,6 +344,9 @@ pub struct State {
     /// The signed-in user's own channels (none while that isn't known).
     /// See [`owns`](Self::owns).
     pub mine: Loadable<Vec<Channel>>,
+    /// The videos being added to them: files on their way, an address
+    /// being fetched.
+    pub uploads: Uploads,
     /// The signed-in user's media profile: their content preferences, which
     /// the feeds are filtered by.
     profile: Option<String>,
@@ -382,6 +389,7 @@ impl State {
             images,
             account: Account::SignedOut,
             mine: Loadable::Ready(Vec::new()),
+            uploads: Uploads::default(),
             profile: None,
             pages: Vec::new(),
             search: TextInput::new(),
@@ -621,6 +629,7 @@ impl State {
             PageKind::Mine(_) => Some("My channels"),
             PageKind::Preferences(_) => Some("Preferences"),
             PageKind::Manage(p) => Some(p.name()),
+            PageKind::Upload => Some("Upload"),
         };
         match page {
             Some(page) if !page.is_empty() => format!("{page} - FF.ST"),
@@ -829,6 +838,7 @@ impl State {
             PageKind::Mine(_) => self.refresh_mine(),
             PageKind::Preferences(_) => self.load_preferences(page_id),
             PageKind::Manage(_) => self.reload_manage(page_id),
+            PageKind::Upload => self.load_mine(),
         }
     }
 
@@ -884,6 +894,7 @@ impl State {
             PageKind::Mine(_) => self.refresh_mine(),
             PageKind::Preferences(_) => self.load_preferences(id),
             PageKind::Manage(_) => self.reload_manage(id),
+            PageKind::Upload => self.load_mine(),
         }
     }
 
@@ -1807,6 +1818,7 @@ impl State {
     fn drop_session(&mut self) {
         self.api = Api::anonymous();
         self.account = Account::SignedOut;
+        self.uploads.forget();
         std::thread::spawn(auth::forget);
     }
 }

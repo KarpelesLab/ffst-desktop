@@ -9,6 +9,7 @@ mod preferences;
 mod stage;
 #[cfg(test)]
 mod tests;
+mod upload;
 mod videos;
 
 pub use stage::Icons;
@@ -42,6 +43,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> Element {
         PageKind::Media(p) => media::view(state, cx, page.id, p),
         PageKind::Preferences(p) => preferences::view(cx, page.id, p),
         PageKind::Manage(p) => manage::view(state, cx, page.id, p),
+        PageKind::Upload => upload::view(state, cx, page.id),
     };
     toasts(cx, &state.toasts, |s| &mut s.toasts);
     if let Account::SigningIn(sign_in) = &state.account {

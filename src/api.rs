@@ -17,6 +17,8 @@ pub use preferences::{
     ProfileLanguage, Settings, preferred_track, sound_languages, subtitle_for,
 };
 pub mod manage;
+mod upload;
+pub use upload::{FromUrl, Job, Uploaded};
 
 /// The API and the site live on the same host.
 pub const HOST: &str = "ff.st";
