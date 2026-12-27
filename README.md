@@ -215,7 +215,8 @@ What is missing upstream, and what the app does meanwhile:
 - In a dialog, a menu's list opens out of place, under the dialog, where
   the pointer can't choose from it (who sees a new playlist, the language
   of a playlist's name, the site of a link): the keyboard can, with the
-  menu focused (Down, then Enter). Not yet reported upstream.
+  menu focused (Down, then Enter).
+  ([stipple#138](https://github.com/KarpelesLab/stipple/issues/138))
 
 ## Build and run
 
