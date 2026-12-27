@@ -405,6 +405,13 @@ pub struct State {
     /// or the preferences page asked for them. See
     /// [`settings`](Self::settings).
     settings: Option<(Api, api::Settings)>,
+    /// The videos asked for while the kept sign-in was being looked for,
+    /// each with whether its viewer said they are an adult: they start
+    /// once it is known who watches. See [`start_held`](Self::start_held).
+    held: Vec<(u64, bool)>,
+    /// How many times the platform was asked for something.
+    #[cfg(test)]
+    asked: std::cell::Cell<usize>,
     /// The playlists' dialogs.
     pub playlist_ui: PlaylistUi,
     /// The connection's speed as the last video measured it, in bits a
@@ -447,6 +454,9 @@ impl State {
             subtitles_off: false,
             session: Default::default(),
             settings: None,
+            held: Vec::new(),
+            #[cfg(test)]
+            asked: Default::default(),
             playlist_ui: PlaylistUi::new(),
             speed: Arc::new(AtomicU64::new(0)),
             stage_pixels: Arc::new(AtomicU32::new(540)),
@@ -469,11 +479,20 @@ impl State {
         self.account = Account::Restoring;
         std::thread::spawn(move || {
             let token = auth::restore();
-            handle.update(move |s| match token {
-                Some(token) => s.use_token(token, Kept::Stored, true),
-                None => s.account = Account::SignedOut,
-            });
+            handle.update(move |s| s.kept_sign_in(token));
         });
+    }
+
+    /// The sign-in an earlier run kept was looked for: `token` is it, if
+    /// there was one.
+    fn kept_sign_in(&mut self, token: Option<Token>) {
+        match token {
+            Some(token) => self.use_token(token, Kept::Stored, true),
+            None => {
+                self.account = Account::SignedOut;
+                self.start_held();
+            }
+        }
     }
 
     /// Take the app's handle, which lets the state fetch, and load the home
@@ -493,6 +512,8 @@ impl State {
         work: impl FnOnce(&Api) -> T + Send + 'static,
         done: impl FnOnce(&mut State, T) + Send + 'static,
     ) {
+        #[cfg(test)]
+        self.asked.set(self.asked.get() + 1);
         let Some(handle) = self.handle.clone() else {
             return;
         };
@@ -1335,41 +1356,66 @@ impl State {
                 };
                 (user, profile)
             },
-            move |s, (result, profile)| {
-                // Signed out, or in as someone else, in the meantime.
-                if !s.api.same_session(&api) {
-                    return;
-                }
-                match result {
-                    Ok(Some(user)) => {
-                        s.account = Account::SignedIn {
-                            user: Some(user),
-                            kept,
-                        };
-                        s.reload_personal(profile);
-                    }
-                    // The platform wasn't reached: the token may be fine.
-                    Err(e) if e.network => {
-                        s.account = Account::SignedIn { user: None, kept };
-                    }
-                    // A token just issued that names nobody is still the
-                    // one the user approved: what it can't do will say so.
-                    Ok(None) if !restored => {
-                        s.account = Account::SignedIn { user: None, kept };
-                        s.reload_personal(profile);
-                    }
-                    // The token is nobody's (any more).
-                    Ok(None) | Err(_) => {
-                        s.drop_session();
-                        if restored {
-                            s.toast("Your sign-in has expired.", ToastKind::Info);
-                        } else {
-                            s.toast("The sign-in didn't work.", ToastKind::Error);
-                        }
-                    }
-                }
-            },
+            move |s, (user, profile)| s.session_checked(&api, kept, restored, user, profile),
         );
+    }
+
+    /// The platform said whose the token of session `api` is, and what
+    /// their content preferences are.
+    fn session_checked(
+        &mut self,
+        api: &Api,
+        kept: Kept,
+        restored: bool,
+        user: api::Result<Option<User>>,
+        profile: Option<String>,
+    ) {
+        // Signed out, or in as someone else, in the meantime.
+        if !self.api.same_session(api) {
+            return;
+        }
+        match user {
+            Ok(Some(user)) => {
+                self.account = Account::SignedIn {
+                    user: Some(user),
+                    kept,
+                };
+                self.reload_personal(profile);
+            }
+            // The platform wasn't reached: the token may be fine.
+            Err(e) if e.network => {
+                self.account = Account::SignedIn { user: None, kept };
+            }
+            // A token just issued that names nobody is still the one the
+            // user approved: what it can't do will say so.
+            Ok(None) if !restored => {
+                self.account = Account::SignedIn { user: None, kept };
+                self.reload_personal(profile);
+            }
+            // The token is nobody's (any more).
+            Ok(None) | Err(_) => {
+                self.drop_session();
+                if restored {
+                    self.toast("Your sign-in has expired.", ToastKind::Info);
+                } else {
+                    self.toast("The sign-in didn't work.", ToastKind::Error);
+                }
+            }
+        }
+        self.start_held();
+    }
+
+    /// Who watches is known, somebody or nobody: the videos that waited
+    /// to know ([`play`](Self::play)) start, as theirs.
+    fn start_held(&mut self) {
+        for (page_id, adult) in std::mem::take(&mut self.held) {
+            if let Some(p) = self.media_page(page_id)
+                && matches!(p.playback, Playback::Starting)
+            {
+                p.playback = Playback::Idle;
+            }
+            self.play(page_id, adult);
+        }
     }
 
     pub fn sign_out(&mut self) {
@@ -1603,6 +1649,71 @@ mod tests {
         let media = m.media.ready().unwrap();
         assert!(media.liked);
         assert_eq!(media.likes, 1);
+    }
+
+    #[test]
+    fn a_video_waits_to_know_who_watches_it() {
+        let starting = |s: &State| match &s.top().kind {
+            PageKind::Media(p) => matches!(p.playback, Playback::Starting),
+            other => panic!("not a video: {other:?}"),
+        };
+        // Whoever the kept sign-in turns out to be, and when there is none.
+        type Answer = fn(&mut State);
+        let answers: [(Answer, bool); 4] = [
+            (|s| s.kept_sign_in(None), false),
+            (
+                |s| {
+                    let api = s.api.clone();
+                    s.session_checked(&api, Kept::Stored, true, Ok(None), None);
+                },
+                false,
+            ),
+            (
+                |s| {
+                    let api = s.api.clone();
+                    let unreached = api::Error {
+                        network: true,
+                        ..api::Error::new("No network")
+                    };
+                    s.session_checked(&api, Kept::Stored, true, Err(unreached), None);
+                },
+                true,
+            ),
+            (
+                |s| {
+                    let api = s.api.clone();
+                    let user = Ok(Some(User {
+                        name: "Somebody".into(),
+                    }));
+                    s.session_checked(&api, Kept::Stored, true, user, None);
+                },
+                true,
+            ),
+        ];
+        for (answer, signed_in) in answers {
+            let mut s = state();
+            s.account = Account::Restoring;
+            // As at start-up, from an address: the platform isn't asked
+            // for the stream as nobody.
+            assert!(s.open_address("@VP-NET/Cy1R0b"));
+            let id = s.top().id;
+            assert_eq!(s.held, [(id, false)]);
+            assert!(starting(&s));
+            // Asked for again meanwhile, it still starts once.
+            s.play(id, true);
+            assert_eq!(s.held, [(id, true)]);
+
+            answer(&mut s);
+            assert_eq!(s.signed_in(), signed_in);
+            // It was started (which, without the app, does nothing).
+            assert!(s.held.is_empty());
+            assert!(!starting(&s));
+        }
+
+        // With nothing being looked for, nothing waits.
+        let mut s = state();
+        s.open_media(media("a"));
+        assert!(s.held.is_empty());
     }
 
     #[test]

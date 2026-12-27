@@ -7,7 +7,7 @@ use stipple::platform::{MediaCommand, MediaMetadata, MediaSession, PlaybackState
 use stipple::prelude::*;
 use stipple::video::VideoStatus;
 
-use super::{Hover, MediaPage, PageKind, Playback, State, VIDEO};
+use super::{Account, Hover, MediaPage, PageKind, Playback, State, VIDEO};
 use crate::api::{self, Media};
 use crate::player::{self, Level, Player, Quality};
 use crate::timeline::{self, Skip};
@@ -164,6 +164,21 @@ impl State {
     /// error), it goes on from where the video was. `adult` says the
     /// viewer confirmed being one.
     pub fn play(&mut self, page_id: u64, adult: bool) {
+        // While the sign-in an earlier run kept is being looked for, the
+        // platform would take the viewer for nobody (no place to go on
+        // from, none of their languages, nothing of their own): the video
+        // waits, and starts once that answered (`start_held`).
+        if matches!(self.account, Account::Restoring) {
+            let Some(p) = self.media_page(page_id) else {
+                return;
+            };
+            if p.player().is_none() {
+                p.playback = Playback::Starting;
+            }
+            self.held.retain(|(held, _)| *held != page_id);
+            self.held.push((page_id, adult));
+            return;
+        }
         let Some(handle) = self.handle.clone() else {
             return;
         };
