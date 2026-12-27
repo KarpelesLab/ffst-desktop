@@ -10,7 +10,7 @@ publish = false
 
 [dependencies]
 # UI toolkit: windowing, rendering, widgets, secure storage, opening URLs.
-stipple = { version = "0.0.13", features = ["video", "audio", "h264", "hevc", "av1"] }
+stipple = { version = "0.0.16", features = ["video", "audio", "h264", "hevc", "av1", "ass"] }
 # The platform's REST client: requests, OAuth2 token renewal.
 klbfw = "0.2"
 # HTTP for everything that isn't the REST API: thumbnails, playlists, segments.

@@ -142,6 +142,7 @@ pub fn stage(
                 KeyInput::Text(t) if t == " " || t == "k" => s.toggle_play(page_id),
                 KeyInput::Text(t) if t == "m" => s.toggle_mute(),
                 KeyInput::Text(t) if t == "f" => s.toggle_fullscreen(),
+                KeyInput::Text(t) if t == "c" => s.toggle_subtitles(page_id),
                 KeyInput::Escape => s.set_fullscreen(false),
                 KeyInput::Left => s.seek_by(page_id, -5.0),
                 KeyInput::Right => s.seek_by(page_id, 5.0),
@@ -245,6 +246,19 @@ fn controls(
     .on_change(cx, move |s: &mut State| s.quality_chosen(page_id))
     .width(176.0);
 
+    // Only where the media has some.
+    let subtitles = (!page.subtitles.is_empty()).then(|| {
+        let choices: Vec<String> = std::iter::once("Subtitles off".to_owned())
+            .chain(page.subtitles.iter().map(|track| track.label()))
+            .collect();
+        select(cx, &choices, &page.subtitle, |s: &mut State| {
+            s.subtitle_menu()
+        })
+        .on_change(cx, move |s: &mut State| s.subtitle_chosen(page_id))
+        .width(150.0)
+        .a11y_label("Subtitles")
+    });
+
     let screen = if state.fullscreen {
         icon_button(&icons.reduce, "Leave full screen")
     } else {
@@ -252,20 +266,21 @@ fn controls(
     }
     .on_tap(cx, State::toggle_fullscreen);
 
-    row(vec![
+    let mut parts = vec![
         play,
         time,
         seek_bar(cx, page_id, played, buffered),
         sound,
         volume,
-        quality,
-        screen,
-    ])
-    .gap(theme.spacing.sm)
-    .align(Align::Start, Align::Center)
-    .padding(Insets::symmetric(theme.spacing.sm, 0.0))
-    .height(BAR)
-    .fill(BAR_COLOR)
+    ];
+    parts.extend(subtitles);
+    parts.extend([quality, screen]);
+    row(parts)
+        .gap(theme.spacing.sm)
+        .align(Align::Start, Align::Center)
+        .padding(Insets::symmetric(theme.spacing.sm, 0.0))
+        .height(BAR)
+        .fill(BAR_COLOR)
 }
 
 /// The seek bar: how much has played over how much is fetched. A press or

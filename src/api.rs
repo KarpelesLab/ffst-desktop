@@ -189,6 +189,38 @@ pub struct Watch {
     pub session: Option<String>,
     /// Where the viewer left off, in seconds.
     pub position: f64,
+    /// The subtitles the app can show, in the platform's order.
+    pub subtitles: Vec<Subtitle>,
+    /// The font files that come with the media, for its ASS subtitles.
+    pub fonts: Vec<String>,
+}
+
+/// A subtitle track of a media: a file beside its stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Subtitle {
+    pub title: String,
+    /// As the platform says it: `en-US`.
+    pub language: String,
+    pub format: SubtitleFormat,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubtitleFormat {
+    /// ASS or SSA: typeset, in the media's fonts.
+    Ass,
+    Srt,
+}
+
+impl Subtitle {
+    /// What its menu entry says.
+    pub fn label(&self) -> String {
+        match (self.title.is_empty(), self.language.is_empty()) {
+            (false, _) => self.title.clone(),
+            (true, false) => self.language.clone(),
+            (true, true) => "Subtitles".into(),
+        }
+    }
 }
 
 impl Media {
@@ -561,11 +593,45 @@ fn watch(v: &Value) -> Option<Watch> {
         .into_iter()
         .chain(urls.values())
         .find_map(|u| u.as_str().filter(|u| !u.is_empty()))?;
+    let files = v["Files"].as_array().into_iter().flatten();
     Some(Watch {
         stream: stream.to_owned(),
         session: optional(v, "Media_WatchSession__"),
         position: number(&v["Position"]),
+        subtitles: files.clone().filter_map(subtitle).collect(),
+        fonts: files.filter_map(font).collect(),
     })
+}
+
+/// A subtitle file of the kinds the app shows. The platform also has
+/// picture subtitles (PGS, VobSub), which it doesn't.
+fn subtitle(file: &Value) -> Option<Subtitle> {
+    if file["type"].as_str() != Some("subs") {
+        return None;
+    }
+    let format = match file["format"].as_str()? {
+        "ass" | "ssa" => SubtitleFormat::Ass,
+        "subrip" | "srt" => SubtitleFormat::Srt,
+        _ => return None,
+    };
+    Some(Subtitle {
+        title: text(file, "title"),
+        language: text(file, "language"),
+        format,
+        url: optional(file, "url")?,
+    })
+}
+
+/// A file attached to the media that is a font, by its name.
+fn font(file: &Value) -> Option<String> {
+    if file["type"].as_str() != Some("file") {
+        return None;
+    }
+    let name = file["filename"].as_str()?.to_ascii_lowercase();
+    [".ttf", ".otf", ".ttc", ".otc"]
+        .iter()
+        .any(|ext| name.ends_with(ext))
+        .then(|| optional(file, "url"))?
 }
 
 fn playlist(v: &Value) -> Playlist {
@@ -607,6 +673,39 @@ mod tests {
 
     /// A media as `Channel/Media:search` sends it: numbers as strings, nulls
     /// for what nobody signed in has.
+    #[test]
+    fn a_watch_answer_names_the_stream_and_the_subtitles_the_app_shows() {
+        let w = watch(&json!({
+            "Urls": {"original": "https://x/master.m3u8"},
+            "Media_WatchSession__": "mws-1",
+            "Position": "12.5",
+            "Files": [
+                {"type": "file", "filename": "Roboto-Medium.ttf", "url": "https://x/f1"},
+                {"type": "file", "filename": "CONSOLA.TTF", "url": "https://x/f2"},
+                {"type": "file", "filename": "cover.jpg", "url": "https://x/c"},
+                {"type": "subs", "title": "English subs", "language": "en-US", "format": "ass", "url": "https://x/s1"},
+                {"type": "subs", "title": "", "language": "fr-FR", "format": "subrip", "url": "https://x/s2"},
+                {"type": "subs", "title": "Pictures", "language": "ja-JP", "format": "hdmv_pgs_subtitle", "url": "https://x/s3"},
+            ],
+        }))
+        .unwrap();
+        assert_eq!(w.stream, "https://x/master.m3u8");
+        assert_eq!(w.session.as_deref(), Some("mws-1"));
+        assert_eq!(w.position, 12.5);
+        assert_eq!(w.fonts, ["https://x/f1", "https://x/f2"]);
+        let tracks: Vec<_> = w.subtitles.iter().map(|s| (s.label(), s.format)).collect();
+        assert_eq!(
+            tracks,
+            [
+                ("English subs".to_owned(), SubtitleFormat::Ass),
+                ("fr-FR".to_owned(), SubtitleFormat::Srt),
+            ]
+        );
+        // None: nothing to show, nothing to fetch.
+        let w = watch(&json!({"Urls": {"original": "https://x/m"}})).unwrap();
+        assert!(w.subtitles.is_empty() && w.fonts.is_empty());
+    }
+
     #[test]
     fn media_reads_the_platforms_shapes() {
         let v = json!({

@@ -149,6 +149,11 @@ fn get(url: &str) -> Result<Vec<u8>, Failed> {
     }
 }
 
+/// A file that comes with a media (its subtitles, a font), fetched whole.
+pub fn file(url: &str) -> Result<Vec<u8>, String> {
+    get(url).map_err(|e| e.why)
+}
+
 fn get_text(url: &str) -> Result<String, String> {
     let bytes = get(url).map_err(|e| e.why)?;
     String::from_utf8(bytes).map_err(|_| "This isn't a playlist.".to_owned())

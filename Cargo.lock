@@ -303,10 +303,29 @@ dependencies = [
 ]
 
 [[package]]
-name = "oxideav-av1"
-version = "0.1.26"
+name = "oxideav-ac3"
+version = "0.0.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2a8428bd3ce79d32bad61e14188e13f08eee07186d4f6e728fff537ed0528d04"
+checksum = "0dff32c802f901b355a6e20b08755c302bbd39ae21d4ee5d690fb1d08077edc3"
+dependencies = [
+ "oxideav-core",
+]
+
+[[package]]
+name = "oxideav-ass"
+version = "0.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b0ef43ea173eba7849b977e6ae5e98e2a18fc18fb0d8367374fa2644ecec0fb"
+dependencies = [
+ "oxideav-core",
+ "oxideav-subtitle",
+]
+
+[[package]]
+name = "oxideav-av1"
+version = "0.1.27"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b09397cb80543d7ab8a85c640b77058479973c6bd99a594e7c44393fa466cb71"
 dependencies = [
  "oxideav-core",
 ]
@@ -322,9 +341,9 @@ dependencies = [
 
 [[package]]
 name = "oxideav-bitstream"
-version = "0.0.6"
+version = "0.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e6784c184eb98d489728997dc85d205797cb30d01c39a2ef9a61dd39fa474b15"
+checksum = "cbe5f2bc957070b221854821df1a3ba18e7c46633bdda8d5a302c490b536db43"
 
 [[package]]
 name = "oxideav-bmp"
@@ -337,9 +356,9 @@ dependencies = [
 
 [[package]]
 name = "oxideav-core"
-version = "0.1.44"
+version = "0.1.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7b2a6947a75b82bf8acc0e04caf64d3a7d97a77475bc79f7ea58e810e4c10da"
+checksum = "9eadbcf22a862034332b38b8a1fdf264474b04e7a3a85bf552a359e5b26988b8"
 dependencies = [
  "bytemuck",
  "serde_json",
@@ -406,9 +425,9 @@ dependencies = [
 
 [[package]]
 name = "oxideav-mjpeg"
-version = "0.1.17"
+version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a0b968b8a04dbaa0b7b0942e5181579f0684b0596749520ae2e52c1d58a808c"
+checksum = "091ff3bf6ac4a4f2297ba0ea3df38651e8e6948ee880a75411690f3e0dcdfa67"
 dependencies = [
  "oxideav-core",
 ]
@@ -433,9 +452,9 @@ dependencies = [
 
 [[package]]
 name = "oxideav-mp4"
-version = "0.0.12"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c5e0c0963e108f6657f8d553c6002a6d6a1fa933f75e5093554dbc88612a96ff"
+checksum = "7199f452b33ada878031d874c3976289c00dba55630f3e509db2802c7ce8a423"
 dependencies = [
  "aes",
  "cbc",
@@ -450,6 +469,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "200b1423600b8346ea96c2c2b7ee2a5a04094763dd64e92b943627288af60580"
 dependencies = [
  "oxideav-core",
+]
+
+[[package]]
+name = "oxideav-mpegts"
+version = "0.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f5b8a507a84811d3dbb51d21e744d282f3e0f083f32a250353d0e9648f875947"
+dependencies = [
+ "oxideav-core",
+ "thiserror",
 ]
 
 [[package]]
@@ -490,9 +519,9 @@ dependencies = [
 
 [[package]]
 name = "oxideav-png"
-version = "0.1.15"
+version = "0.1.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2dd6e8b2aa2c0c621eb5fd706ba3c8750176380adb092038f216fd51bb750f54"
+checksum = "dda3de9e73f6caf2192ecf5ee33963a6c99a06e3e265a6dadda21634d6a50f2a"
 dependencies = [
  "compcol 0.8.3",
  "oxideav-core",
@@ -522,6 +551,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxideav-scribe"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b84a9ab56e92331a9966a502bbb2d4d45090ca1db647d3c0b5bc4f65af2a479"
+dependencies = [
+ "intl 0.4.1",
+ "oxideav-core",
+ "oxideav-otf",
+ "oxideav-png",
+ "oxideav-ttf",
+]
+
+[[package]]
 name = "oxideav-subtitle"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -529,6 +571,8 @@ checksum = "0ba61e68176022a17ef3dec8583a8226a8a4c5280f70366d0a9299879f6347bf"
 dependencies = [
  "oxideav-core",
  "oxideav-pixfmt",
+ "oxideav-raster",
+ "oxideav-scribe 0.2.1",
 ]
 
 [[package]]
@@ -541,7 +585,7 @@ dependencies = [
  "compcol 0.6.11",
  "log",
  "oxideav-core",
- "oxideav-scribe",
+ "oxideav-scribe 0.1.10",
 ]
 
 [[package]]
@@ -576,9 +620,9 @@ dependencies = [
 
 [[package]]
 name = "oxideav-vp8"
-version = "0.2.11"
+version = "0.2.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "242a56e0da5e48fe04696748746f293b4589cef40f33764bb7250d73c20d5a4b"
+checksum = "1b2b1d494d497eb9d52f4ebdbcd88ddde7e2338ab9aa6d93524170c301de7166"
 dependencies = [
  "oxideav-core",
 ]
@@ -607,9 +651,9 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "proc-macro2"
-version = "1.0.107"
+version = "1.0.112"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
+checksum = "98498feb02bb59e43915480cf71e8e2f2fa2e787c29705f563aab7b4a7916263"
 dependencies = [
  "unicode-ident",
 ]
@@ -727,14 +771,16 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "stipple"
-version = "0.0.13"
+version = "0.0.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f105a676ee5c6bd3d5e77020c301cd9c449854dfcdae0119b8a2c1f49bdcb93c"
+checksum = "41666f10ab57e921a5d975778960f056644bebe3950926556b0df5e2b04f1d7e"
 dependencies = [
  "compcol 0.8.3",
  "dlsym 0.1.1",
  "intl 0.4.1",
  "oxideav-aac",
+ "oxideav-ac3",
+ "oxideav-ass",
  "oxideav-av1",
  "oxideav-basic",
  "oxideav-bmp",
@@ -749,12 +795,13 @@ dependencies = [
  "oxideav-mp3",
  "oxideav-mp4",
  "oxideav-mpeg12video",
+ "oxideav-mpegts",
  "oxideav-ogg",
  "oxideav-opus",
  "oxideav-pixfmt",
  "oxideav-png",
  "oxideav-raster",
- "oxideav-scribe",
+ "oxideav-scribe 0.1.10",
  "oxideav-subtitle",
  "oxideav-svg",
  "oxideav-ttf",

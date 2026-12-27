@@ -41,22 +41,19 @@ software.
   segments. A choice applies from the next segment on.
 - **Keys**, with the picture focused (click it): Space or K plays and
   pauses, Left and Right move 5 seconds, Up and Down change the volume, M
-  silences, F and Escape are for the whole screen.
+  silences, C turns the subtitles off and on, F and Escape are for the
+  whole screen.
+- **Subtitles** show where a video has them, unless you turned them off:
+  ASS ones as they are typeset, in the fonts that come with the video,
+  and SRT ones. Picture subtitles (PGS, VobSub) aren't shown.
 
 Not played: live streams, MPEG-TS segments, byte-range playlists and
 encrypted streams (the page says which, and "Open on ff.st" is beside it).
-Subtitles, other audio languages, chapters and the seek bar's preview
-pictures aren't there yet.
+Other audio languages, chapters and the seek bar's preview pictures
+aren't there yet.
 
 ### Known
 
-- In full screen on Linux the menu bar stays above the picture
-  ([stipple#127](https://github.com/KarpelesLab/stipple/issues/127)).
-- No subtitles yet. The site's are mostly ASS files with their fonts:
-  reading one as plain cues is
-  [stipple#129](https://github.com/KarpelesLab/stipple/issues/129), drawing
-  it as typeset is
-  [stipple#130](https://github.com/KarpelesLab/stipple/issues/130).
 - The playlists are read by the app until OxideAV does
   ([oxideav-workspace#11](https://github.com/OxideAV/oxideav-workspace/issues/11)).
 

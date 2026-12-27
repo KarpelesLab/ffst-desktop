@@ -143,6 +143,14 @@ pub struct MediaPage {
     scrubs: u64,
     /// The quality menu: "Auto", then the player's renditions.
     pub quality: Select,
+    /// The media's subtitle tracks and fonts, known once it plays.
+    pub subtitles: Vec<api::Subtitle>,
+    pub fonts: Vec<String>,
+    /// The subtitles menu: "Off", then the tracks.
+    pub subtitle: Select,
+    /// Counts the choices, so a track that arrives after another was
+    /// chosen isn't shown.
+    subtitle_choices: u64,
 }
 
 impl MediaPage {
@@ -158,6 +166,10 @@ impl MediaPage {
             scrub: None,
             scrubs: 0,
             quality: Select::new(Some(0)),
+            subtitles: Vec::new(),
+            fonts: Vec::new(),
+            subtitle: Select::new(Some(0)),
+            subtitle_choices: 0,
         }
     }
 
@@ -168,6 +180,45 @@ impl MediaPage {
             _ => None,
         }
     }
+}
+
+/// A video opened, with the subtitle tracks and the fonts of its media.
+type Playing = (Player, Vec<api::Subtitle>, Vec<String>);
+
+/// A subtitle track read, as the video takes it.
+enum Loaded {
+    Typeset(stipple::video::AssSubtitles),
+    Cues(stipple::video::Subtitles),
+}
+
+/// Fetch and read a subtitle track, and for a typeset one the media's
+/// fonts (side by side; one that doesn't come is done without, the
+/// system's of that name standing in).
+fn load_subtitles(track: &api::Subtitle, fonts: &[String]) -> Result<Loaded, String> {
+    use stipple::video::{AssSubtitles, Subtitles};
+    let fonts: Vec<_> = match track.format {
+        api::SubtitleFormat::Ass => fonts
+            .iter()
+            .cloned()
+            .map(|url| std::thread::spawn(move || player::file(&url)))
+            .collect(),
+        api::SubtitleFormat::Srt => Vec::new(),
+    };
+    let bytes = player::file(&track.url)?;
+    Ok(match track.format {
+        api::SubtitleFormat::Ass => {
+            let mut script = AssSubtitles::parse(&bytes).map_err(|e| e.to_string())?;
+            for font in fonts {
+                if let Ok(Ok(font)) = font.join() {
+                    script = script.font(font);
+                }
+            }
+            Loaded::Typeset(script)
+        }
+        api::SubtitleFormat::Srt => {
+            Loaded::Cues(Subtitles::parse_srt(&bytes).map_err(|e| e.to_string())?)
+        }
+    })
 }
 
 /// Where a media page's video stands.
@@ -277,6 +328,8 @@ pub struct State {
     /// kept from one video to the next.
     pub volume: f64,
     pub muted: bool,
+    /// The viewer turned subtitles off: videos start without them.
+    pub subtitles_off: bool,
     /// The connection's speed as the last video measured it, in bits a
     /// second (0: not yet), which the next one starts from.
     speed: Arc<AtomicU64>,
@@ -310,6 +363,7 @@ impl State {
             icons: crate::view::Icons::new(),
             volume: 1.0,
             muted: false,
+            subtitles_off: false,
             speed: Arc::new(AtomicU64::new(0)),
             stage_pixels: Arc::new(AtomicU32::new(540)),
             fullscreen: false,
@@ -1096,6 +1150,7 @@ impl State {
         self.run(
             move |api| {
                 let watch = api.watch(&channel, &key, adult)?;
+                let files = (watch.subtitles.clone(), watch.fonts.clone());
                 let start = resume.unwrap_or(Duration::from_secs_f64(watch.position.max(0.0)));
                 let report = {
                     let api = api.clone();
@@ -1120,23 +1175,32 @@ impl State {
                     notify: Box::new(move || handle.update(|_| {})),
                     report: Box::new(report),
                 };
-                Player::open(&watch.stream, start, options).map_err(api::Error::new)
+                let player =
+                    Player::open(&watch.stream, start, options).map_err(api::Error::new)?;
+                Ok((player, files.0, files.1))
             },
             move |s, result| s.playback_ready(page_id, result),
         );
     }
 
-    fn playback_ready(&mut self, page_id: u64, result: api::Result<Player>) {
+    fn playback_ready(&mut self, page_id: u64, result: api::Result<Playing>) {
         let showing = self.top().id == page_id;
+        let subtitles_off = self.subtitles_off;
         // (A page closed meanwhile: the player closes with `result`.)
         let Some(p) = self.media_page(page_id) else {
             return;
         };
         p.playback = match result {
-            Ok(player) => {
+            Ok((player, subtitles, fonts)) => {
                 if showing {
                     player.video.play();
                 }
+                // Subtitles show unless the viewer turned them off: the
+                // first track, as the platform orders them.
+                let first = usize::from(!subtitles.is_empty() && !subtitles_off);
+                p.subtitle.set_selected(Some(first));
+                p.subtitles = subtitles;
+                p.fonts = fonts;
                 p.quality.set_selected(Some(match player.quality() {
                     Quality::Auto => 0,
                     Quality::Fixed(i) => i + 1,
@@ -1148,6 +1212,7 @@ impl State {
                 message: e.message,
             },
         };
+        self.show_subtitles(page_id);
     }
 
     /// Play or pause; at the end, play again from the start.
@@ -1261,6 +1326,86 @@ impl State {
         };
         if let Some(player) = p.player() {
             player.set_quality(quality);
+        }
+    }
+
+    /// The subtitles menu of page `page_id` chose. Turning them off, or on
+    /// again, is kept for the videos after this one.
+    pub fn subtitle_chosen(&mut self, page_id: u64) {
+        let Some(p) = self.media_page(page_id) else {
+            return;
+        };
+        let off = matches!(p.subtitle.selected(), Some(0) | None);
+        self.subtitles_off = off;
+        self.show_subtitles(page_id);
+    }
+
+    /// Turn the subtitles of page `page_id` off, or on again.
+    pub fn toggle_subtitles(&mut self, page_id: u64) {
+        let Some(p) = self.media_page(page_id) else {
+            return;
+        };
+        if p.subtitles.is_empty() {
+            return;
+        }
+        let next = match p.subtitle.selected() {
+            Some(0) | None => 1,
+            Some(_) => 0,
+        };
+        p.subtitle.set_selected(Some(next));
+        self.subtitle_chosen(page_id);
+    }
+
+    /// Show what the subtitles menu of page `page_id` says: nothing, or a
+    /// track, fetched with the media's fonts if it is typeset with them.
+    fn show_subtitles(&mut self, page_id: u64) {
+        let Some(p) = self.media_page(page_id) else {
+            return;
+        };
+        p.subtitle_choices += 1;
+        let choice = p.subtitle_choices;
+        let Some(video) = p.player().map(|player| player.video.clone()) else {
+            return;
+        };
+        let track = match p.subtitle.selected() {
+            Some(i) if i > 0 => p.subtitles.get(i - 1).cloned(),
+            _ => None,
+        };
+        let Some(track) = track else {
+            // (Letting go of one kind lets go of the other.)
+            video.set_subtitles(None);
+            return;
+        };
+        let fonts = p.fonts.clone();
+        self.run(
+            move |_| load_subtitles(&track, &fonts),
+            move |s, loaded| {
+                let Some(p) = s.media_page(page_id) else {
+                    return;
+                };
+                if p.subtitle_choices != choice {
+                    return;
+                }
+                match loaded {
+                    Ok(Loaded::Typeset(script)) => video.set_ass_subtitles(Some(script)),
+                    Ok(Loaded::Cues(cues)) => video.set_subtitles(Some(cues)),
+                    Err(why) => {
+                        p.subtitle.set_selected(Some(0));
+                        s.toast(
+                            format!("The subtitles couldn't be shown: {why}"),
+                            ToastKind::Error,
+                        );
+                    }
+                }
+            },
+        );
+    }
+
+    /// The subtitles menu of the media page showing, for its widget.
+    pub fn subtitle_menu(&mut self) -> &mut Select {
+        match self.pages.last_mut().map(|p| &mut p.kind) {
+            Some(PageKind::Media(p)) => &mut p.subtitle,
+            _ => &mut self.spare_select,
         }
     }
 
