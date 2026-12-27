@@ -25,6 +25,14 @@ and [rsurl](https://github.com/KarpelesLab/rsurl) (HTTP).
 - Your preferences (Account > Preferences): what is listed, the playback
   settings the site keeps, and the languages you watch in, in your order,
   each with its subtitles or its sound only.
+- Your own videos, signed in: "Manage" on the page of a video of one of
+  your channels opens what the site's owner tabs do. Its details (the title
+  and the description in each language, visibility, audience, projection),
+  with a button to delete it; its thumbnails, made from the picture the
+  video stands on or from a file; its chapters; the variants the platform
+  made of its file, and their streams' titles.
+- A video the platform is still encoding says so, and plays once it is
+  ready.
 
 Signing in happens in your browser: the app opens the site's sign-in page
 and carries on once you approved it there. The token is kept in the OS's
